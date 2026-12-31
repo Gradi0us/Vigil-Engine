@@ -29,9 +29,15 @@ internal data class Box(var x: Float, var y: Float, var w: Float, var h: Float) 
 
 internal enum class Snap { NONE, LEFT, RIGHT, FULL }
 
-internal class WindowLayout(val area: Box, minimumWidth: Float, minimumHeight: Float) {
+internal class WindowLayout(val area: Box, minimumWidth: Float, minimumHeight: Float, val initialArea: Box = area) {
     private val minW = min(minimumWidth, area.w / 2)
-    private val minH = min(minimumHeight, area.h)
+    private val minH = min(minimumHeight, initialArea.h)
+
+    fun place(w: Float, h: Float, stored: Box?, previous: Box?, step: Float): Box {
+        val available = WindowLayout(initialArea, minW, minH)
+        return if (stored != null && previous == null) available.fit(stored.copy())
+            else available.initial(stored?.w ?: w, stored?.h ?: h, previous, step)
+    }
 
     fun fit(b: Box): Box {
         b.w = b.w.coerceIn(minW, area.w)

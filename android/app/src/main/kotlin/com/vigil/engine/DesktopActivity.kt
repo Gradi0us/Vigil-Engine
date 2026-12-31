@@ -62,7 +62,10 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     private val plug = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) { apps.storageChanged() }
     }
-    internal fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+    internal fun toast(s: String) {
+        if (shown && ::apps.isInitialized && box.width > 0) apps.notifyUser(s)
+        else Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+    }
     internal fun loadCover(p: Program) = shelf.loadCover(p)
     internal fun deskIdle() = guests.idle && !openingProgram && !intent.hasExtra(RUN) && Engine.deskAlive() == 0
 
@@ -120,7 +123,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, k: Int) {
         Engine.surface(h.surface)
         if (open) return
-        android.system.Os.setenv("VIGIL_KHUNG", "${Ui.px(this, Dim.MENU_BAR) * high / maxOf(1, k)}", true) // chừa thanh menu, cửa sổ dùng khung sáng
+        android.system.Os.setenv("VIGIL_KHUNG", "${apps.safe.windowTop * high / maxOf(1, k)}", true) // chừa thanh menu, cửa sổ dùng khung sáng
         val r = Engine.deskOpen(Store.root(this).path, Store.tmp(this).path, File(Store.results(this), "nhat-ky-ban.txt").path)
         if (r != 0 && r != -1) { guests.cancelPending(); screen.visibility = View.INVISIBLE; toast("Windows: " + EngineText.failure(r)); return }
         open = true

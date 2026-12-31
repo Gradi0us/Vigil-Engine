@@ -31,7 +31,9 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
     private val slop = ViewConfiguration.get(a).scaledTouchSlop
     private var cell = px(Dim.DOCK_CELL)
     private var size = px(Dim.DOCK_ICON)
-    private var safe = 0
+    private var safe = SafeArea.calculate(resources.displayMetrics.density)
+    val glassHeight get() = size + 2 * margin
+    private var windows = emptyList<DesktopWindow>()
     private val dockArea = Box()
     private val tap = DockTap(slop)
     private var scrollStart = 0f
@@ -48,12 +50,32 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
     var hidden = false; private set
     var pinned = false; private set
     private val lift = Motion(this, Springs.DOCK) {
-        translationY = it * (size + 3*margin)
+        translationY = it * (glassHeight + safe.dockBottom)
     }
     val grip = object : FrameLayout(a) {
-        override fun dispatchTouchEvent(e: MotionEvent): Boolean {
-            if (e.actionMasked == MotionEvent.ACTION_DOWN && e.y < height - 2 * margin) return false
-            return super.dispatchTouchEvent(e)
+        private var x0 = 0f
+        private var y0 = 0f
+        private var swiped = false
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    x0 = e.rawX
+                    y0 = e.rawY
+                    swiped = false
+                }
+                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                    val dy = y0 - e.rawY
+                    if (!swiped && dy > maxOf(slop.toFloat(), abs(e.rawX - x0))) {
+                        swiped = true
+                        isPressed = false
+                        reveal()
+                    }
+                    if (swiped && e.actionMasked == MotionEvent.ACTION_UP && dy > rootView.height * .45f)
+                        apps.open("start")
+                }
+            }
+            return swiped || super.onTouchEvent(e)
         }
     }.apply {
         addView(View(a).apply { background = rounded(Ui.colors(a).onAccent); alpha = .65f },
@@ -61,6 +83,10 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         visibility = GONE
         interactive(t("Hiện Dock", "Show Dock"))
         setOnClickListener { reveal() }
+        setOnHoverListener { _, e ->
+            if (e.actionMasked == MotionEvent.ACTION_HOVER_ENTER) reveal()
+            false
+        }
     }
     private val settle = Runnable { unpin() }
     private val press = Runnable {
@@ -82,8 +108,8 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         scroller.clipToPadding = false
         scroller.isHorizontalScrollBarEnabled = false
         scroller.addView(rail, -2, -2)
-        addView(glass, LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin = margin })
-        addView(scroller, LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin = margin })
+        addView(glass, LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin = safe.dockBottom })
+        addView(scroller, LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply { bottomMargin = safe.dockBottom })
         label.visibility = INVISIBLE
         label.maxWidth = px(200)
         label.maxLines = 1
@@ -139,6 +165,7 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         calm = Ui.calm(a)
         zoom = if (calm) 0f else Ui.dockZoom(a)
         size = px(Dim.DOCK_ICON * Ui.dockSize(a))
+        apps.dockSizeChanged()
         cell = maxOf(px(Dim.HIT), size + margin)
         glass.radius = Ui.dp(a, Dim.inner(Dim.DOCK_R, 6f) * Ui.dockSize(a)) + margin
         val data = listOf(palette, size, zoom, calm, Look.vi(), open, idle, wins.map { it.copy(l = 0, t = 0, r = 0, b = 0) }, waiting, shelf.programs,
@@ -198,16 +225,16 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
     }
     override fun onMeasure(w: Int, h: Int) {
         val available = MeasureSpec.getSize(w)
-        scroller.measure(MeasureSpec.makeMeasureSpec((available-2*maxOf(safe, margin)).coerceAtLeast(1), MeasureSpec.AT_MOST),
+        scroller.measure(MeasureSpec.makeMeasureSpec((available-2*maxOf(safe.left, safe.right, margin)).coerceAtLeast(1), MeasureSpec.AT_MOST),
             MeasureSpec.makeMeasureSpec(size + 2*margin, MeasureSpec.EXACTLY))
         glass.measure(MeasureSpec.makeMeasureSpec(scroller.measuredWidth, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(size + 2*margin, MeasureSpec.EXACTLY))
         label.measure(MeasureSpec.makeMeasureSpec(available, MeasureSpec.AT_MOST), MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
-        setMeasuredDimension(available, size + 3*margin)
+        setMeasuredDimension(available, glassHeight + safe.dockBottom)
     }
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
-        dockArea.set(glass.left.toFloat(), top.toFloat(), glass.width.toFloat(), glass.height.toFloat())
+        dockArea.set(glass.left.toFloat(), (top + glass.top).toFloat(), glass.width.toFloat(), glass.height.toFloat())
         translationY = lift.value * height
         // Chỉ cắt hai đầu khi dải biểu tượng dài hơn màn hình.
         scroller.clipBounds = if (rail.width > scroller.width)
@@ -323,18 +350,29 @@ internal class Dock(private val a: DesktopActivity, private val apps: AppRegistr
         }
         return true
     }
-    fun safeMargin(value: Int) {
-        if (safe != value) { safe = value; requestLayout() }
+    fun insets(value: SafeArea) {
+        safe = value
+        for (v in listOf(glass, scroller, grip)) {
+            val lp = v.layoutParams as LayoutParams
+            lp.bottomMargin = value.dockBottom
+            v.layoutParams = lp
+        }
+        requestLayout()
     }
     fun contains(x: Float, y: Float) = !hidden && x >= glass.left && x < glass.right &&
         y >= top + translationY && y < top + translationY + glass.height
 
-    fun checkOverlap() {
-        val overlap = guests.wins.any { !it.small && guests.touches(it, dockArea) }
-        val next = hideDock(pinned, apps.front != null, overlap, Ui.dockHide(a))
+    fun windowsChanged(value: List<DesktopWindow>) {
+        windows = value
+        checkOverlap()
+    }
+
+    private fun checkOverlap() {
+        val next = hideDock(pinned, dockArea, windows, Ui.dockHide(a))
         val goal = if (next) 1f else 0f
         if (hidden == next && (lift.running || lift.value == goal)) return
         hidden = next
+        apps.dockSizeChanged()
         if (next) clearHot()
         grip.visibility = if (hidden) VISIBLE else GONE
         descendantFocusability = if (hidden) FOCUS_BLOCK_DESCENDANTS else FOCUS_AFTER_DESCENDANTS

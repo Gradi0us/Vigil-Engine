@@ -28,18 +28,22 @@ internal class ControlCenter(private val a: DesktopActivity, private val apps: A
     val visible get() = layer != null
     private val prefs = Store.prefs(a)
 
-    private fun placement() = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.RIGHT).apply {
-        topMargin = root.px(Dim.MENU_BAR + Dim.SPACE)
-        leftMargin = root.px(Dim.GAP)
-        rightMargin = leftMargin
-        bottomMargin = root.px(Dim.GROUP_GAP)
+    private fun FrameLayout.LayoutParams.place(safe: SafeArea) = apply {
+        setMargins(safe.windowLeft, safe.windowTop, safe.windowRight, safe.windowBottom)
     }
+    private fun placement() = FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.RIGHT).place(apps.safe)
 
+    fun insets(safe: SafeArea) {
+        val panel = layer?.getChildAt(0) ?: return
+        panel.layoutParams = (panel.layoutParams as FrameLayout.LayoutParams).place(safe)
+    }
     fun toggle(button: View) {
         if (visible) { dismiss(); return }
         val shield = FrameLayout(a)
         closing = false
         layer = shield
+        shield.clipChildren = false
+        shield.clipToPadding = false
         apps.track(shield)
         val audio = a.getSystemService(AudioManager::class.java)
         val stream = AudioManager.STREAM_MUSIC

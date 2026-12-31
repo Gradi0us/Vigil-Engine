@@ -41,28 +41,37 @@ class WindowManager(
     private val entries = mutableMapOf<String, Entry>()
     private var overview: Overview? = null
     private val hint = SnapPreview(c)
-    private var safeLeft = 0
-    private var safeRight = 0
-    fun insets(left: Int, right: Int) {
-        if (left == safeLeft && right == safeRight) return
-        safeLeft = left
-        safeRight = right
+    private var safe = SafeArea.calculate(density)
+    private var dockHeight = Ui.px(c, Dim.DOCK_ICON * Ui.dockSize(c)) + 2 * Ui.px(c, 6)
+    private var dirty = true
+    internal fun insets(value: SafeArea, height: Int) {
+        if (value == safe && dockHeight == height) return
+        safe = value
+        dockHeight = height
+        dirty = true
         windows.requestLayout()
+        overview?.requestLayout()
     }
+
+    internal var onPlacement: () -> Unit = {}
+    internal fun visibleWindows() = entries.values.filter { order[it.app.id] == State.VISIBLE }
+        .map { it.frame.committed }
+
     private val windows: FrameLayout = object : FrameLayout(c) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val w = MeasureSpec.getSize(widthMeasureSpec)
             val h = MeasureSpec.getSize(heightMeasureSpec)
-            if (w > 0 && h > 0 && (w != measuredWidth || h != measuredHeight ||
-                    this@WindowManager::layout.isInitialized && (layout.area.x != safeLeft.toFloat() || layout.area.right != (w - safeRight).toFloat()))) resize(w, h)
+            if (w > 0 && h > 0 && (dirty || w != measuredWidth || h != measuredHeight)) resize(w, h)
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
         private fun resize(w: Int, h: Int) {
-            val top = minOf(Ui.dp(c, Dim.MENU_BAR), (h - 1).toFloat())
-            this@WindowManager.layout = WindowLayout(Box(safeLeft.toFloat(), top, (w - safeLeft - safeRight).coerceAtLeast(1).toFloat(), h - top),
-                Ui.dp(c, Dim.SIDEBAR + Dim.HIT * 4), Ui.dp(c, Dim.TITLE * 4))
+            dirty = false
+            val initial = safe.initialBounds(w, h, dockHeight, Ui.px(c, Dim.LIGHT_GAP))
+            this@WindowManager.layout = WindowLayout(safe.windowBounds(w, h),
+                Ui.dp(c, Dim.SIDEBAR + Dim.HIT * 4), Ui.dp(c, Dim.TITLE * 4), initial)
             for (entry in entries.values.toList()) entry.fit()
             hint.visibility = INVISIBLE
+            post { onPlacement() }
         }
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
             if (order.guest) return false
@@ -82,6 +91,8 @@ class WindowManager(
     fun title(id: String) = entries[id]?.caption
 
     init {
+        windows.clipChildren = false
+        windows.clipToPadding = false
         root.addView(windows, -1, -1)
         windows.addView(hint, -1, -1)
     }
@@ -204,7 +215,7 @@ class WindowManager(
         }
         cards.addAll(guests)
         if (cards.isEmpty()) return
-        val panel = Overview(c, cards) {
+        val panel = Overview(c, cards, { layout.initialArea }) {
             windows.alpha = 1f
             windows.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             overview = null
@@ -221,7 +232,10 @@ class WindowManager(
     private inner class Entry(val app: VigilApp, private val launch: Box?, private val previous: Box?) : FrameLayout(c), WindowHost {
         override val activity = c.owner()
         var caption = app.name
-        val frame = WindowFrame(c, backdrop, this, { restore(app.id) }, ::preview, ::persist)
+        val frame = WindowFrame(c, backdrop, this, { restore(app.id) }, ::preview) {
+            persist(it)
+            onPlacement()
+        }
         private val genie = Genie(this)
         private val scale = Motion(this, Springs.MINIMIZE) { applyScale(it) }.apply { opacityOnly = true }
         private val opacity = Motion(this, Springs.WINDOW_CLOSE) { alpha = 1f - it }.apply { opacityOnly = true }
@@ -239,6 +253,8 @@ class WindowManager(
             else if (frame.pose != home && order[app.id] == State.VISIBLE) frame.animateFrom(frame.pose, home)
         }
         init {
+            clipChildren = false
+            clipToPadding = false
             isFocusableInTouchMode = true
             frame.accessibilityPaneTitle = caption
             addView(frame, 1, 1)
@@ -265,7 +281,7 @@ class WindowManager(
         }
 
         fun remember() {
-            if (!opening && !shrinking && !scale.running && !genie.running) persist(frame.resting)
+            if (!opening && !shrinking && !scale.running && !genie.running) persist(frame.placement)
         }
 
         fun fit() {
@@ -274,8 +290,7 @@ class WindowManager(
                 val h = app.height * density
                 frame.limits = layout
                 val stored = saved[app.id]?.scaled(density)
-                val initial = layout.initial(stored?.w ?: w, stored?.h ?: h, previous, Ui.dp(c, 24))
-                frame.commit(if (previous == null && stored != null) stored else initial, false)
+                frame.commit(layout.place(w, h, stored, previous, Ui.dp(c, 24)), false)
             } else {
                 if (genie.running || scale.running) {
                     genie.clear()
