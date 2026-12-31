@@ -45,26 +45,7 @@ L(glClearAccum) {
     return 0;
 }
 L(glAccum) { accumulate(g,U32(0),argf(c,1)); return 0; }
-G(glCopyPixels) {
-    int w=I32(2),h=I32(3),m,l;
-    if (w<0 || h<0) { err(g,0x501); return 0; }
-    if (!w || !h) return 0;
-    if (U32(4)!=0x1800 || g->dfb || g->samples>1) { err(g,0x502); return 0; }
-    const GlFmt *f;
-    GTex *src=read_tex(g,0x4000,&m,&l,&f);
-    if (!src || !fb_size(g)) { err(g,0x502); return 0; }
-    int x=I32(0),y=I32(1);
-    int dx=(int)floorf(g->vp[0]+(g->rpos[0]+1)*g->vp[2]*.5f);
-    int dy=(int)floorf(g->vp[1]+(g->rpos[1]+1)*g->vp[3]*.5f);
-    if (dx<0 || dy<0 || dx>=(int)g->w || dy>=(int)g->h) return 0;
-    w=MIN(w,(int)g->w-dx); h=MIN(h,(int)g->h-dy);
-    if (x<0 || y<0 || x>0x7fffffff-w || y>0x7fffffff-h || (u64)w*h>0xfffffff) { err(g,0x501); return 0; }
-    u8 *p=calloc((size_t)w*h,4);
-    if (!p || !grab(g,src,f,m,l,x,y,w,h,0x1908,0x1401,p,w*4)) err(g,0x505);
-    else gfx_update_tex(g->g,g->col,0,0,&(VkOffset3D){dx,dy,0},&(VkExtent3D){w,h,1},p,w*4,w*h*4);
-    free(p); return 0;
-}
-G(glCopyTexImage1D) {
+L(glCopyTexImage1D) {
     int m=I32(1);
     Tex *t=tex_cur(g,U32(0)); const GlFmt *f=gl_fmt(g->d,U32(2),0,0);
     if (U32(0)!=0xde0 || !f || !t) { err(g,0x500); return 0; }
@@ -74,17 +55,17 @@ G(glCopyTexImage1D) {
     if (t->automip) gen_mips(g,t);
     return 0;
 }
-G(glCopyTexSubImage1D) {
+L(glCopyTexSubImage1D) {
     if (U32(0)!=0xde0) err(g,0x500);
     else if (U32(1)>15 || I32(5)<0) err(g,0x501);
     else copy_tex(g,U32(0),I32(1),I32(2),0,0,I32(3),I32(4),U32(5),1);
     return 0;
 }
-L(glEdgeFlag) { g->edge=(u8)U32(0)!=0; return 0; }
-LV(glEdgeFlagv,0,1) { g->edge=*P(u8,0)!=0; return 0; }
-G(glEdgeFlagPointer) {
+LI(glEdgeFlag) { attr(g,A_EDGE,(u8)U32(0)!=0,0,0,0); return 0; }
+LVI(glEdgeFlagv,0,1) { attr(g,A_EDGE,*P(u8,0)!=0,0,0,0); return 0; }
+GI(glEdgeFlagPointer) {
     if (I32(0)<0) err(g,0x501);
-    else { g->edge_ptr=arg(c,1); g->edge_stride=U32(0); }
+    else arr_set(g,A_EDGE,1,0x1401,false,false,U32(0),arg(c,1));
     return 0;
 }
 G(glIndexPointer) {
@@ -96,7 +77,8 @@ G(glGetPointerv) {
     u32 p=U32(0);
     int k=p==0x808e?A_POS:p==0x808f?A_NORMAL:p==0x8090?A_COLOR:p==0x8092?A_TEX+g->cact:-1;
     if (k>=0 && k<NATT) *P(u64,1)=g->vao->a[k].ptr;
-    else if (p==0x8093 || p==0x8091) *P(u64,1)=p==0x8093?g->edge_ptr:g->index_ptr;
+    else if (p==0x8093 || p==0x8091) *P(u64,1)=p==0x8093?g->vao->a[A_EDGE].ptr:g->index_ptr;
+    else if (p==0xdf0 || p==0xdf3) *P(u64,1)=p==0xdf0?(u64)g->fbk:(u64)g->sel;
     else err(g,0x500);
     return 0;
 }
@@ -106,13 +88,6 @@ G(glGetClipPlane) {
     return 0;
 }
 G(glGetPolygonStipple) { memcpy(P(void,0),g->stipple,128); return 0; }
-G(glGetTexEnvfv) {
-    Env *e=&g->env[g->act&7];
-    if (U32(1)==0x2201) memcpy(P(void,2),e->color,16);
-    else if (U32(1)==0x2200) *P(float,2)=e->mode;
-    else err(g,0x500);
-    return 0;
-}
 static void give(Cpu *c,int kind,int i,double v) {
     if (!kind) P(double,2)[i]=v;
     else if (kind==1) P(float,2)[i]=v;
@@ -137,7 +112,7 @@ static u64 light_get(Cpu *c,GL *g,bool mat) {
     u32 p=U32(1);
     bool color=(p>=0x1200 && p<=0x1202) || p==0x1600;
     int n=color || p==0x1203?4:p==0x1204?3:1;
-    for (int i=0;i<n;i++) give(c,2,i,a[i]*(color?2147483647.:1.));
+    for (int i=0;i<n;i++) give(c,2,i,a[i]*(color?COL_INT:1.));
     return 0;
 }
 G(glGetLightiv) { return light_get(c,g,false); }
@@ -188,6 +163,7 @@ static u64 grid(Cpu *c,GL *g,bool two,bool dbl) {
     if (I32(0)<1 || (two && I32(3)<1)) { err(g,0x501); return 0; }
     for (int j=0;j<(two?2:1);j++) {
         double *v=g->grid[two][j];
+        g->gseg[two][j]=I32(j*3);
         v[0]=real_at(c,j*3+1,dbl); v[1]=(real_at(c,j*3+2,dbl)-v[0])/I32(j*3);
     }
     return 0;
@@ -221,20 +197,20 @@ static u64 evaluate(GL *g,bool two,double u,double v) {
     }
     memcpy(g->cur,saved,sizeof saved); return 0;
 }
-L(glEvalCoord1f) { return evaluate(g,false,argf(c,0),0); }
-L(glEvalCoord1d) { return evaluate(g,false,argd(c,0),0); }
-L(glEvalCoord2f) { return evaluate(g,true,argf(c,0),argf(c,1)); }
-L(glEvalCoord2d) { return evaluate(g,true,argd(c,0),argd(c,1)); }
-LV(glEvalCoord1fv,0,4) { return evaluate(g,false,*P(float,0),0); }
-LV(glEvalCoord1dv,0,8) { return evaluate(g,false,*P(double,0),0); }
-LV(glEvalCoord2fv,0,8) { return evaluate(g,true,P(float,0)[0],P(float,0)[1]); }
-LV(glEvalCoord2dv,0,16) { return evaluate(g,true,P(double,0)[0],P(double,0)[1]); }
+LI(glEvalCoord1f) { return evaluate(g,false,argf(c,0),0); }
+LI(glEvalCoord1d) { return evaluate(g,false,argd(c,0),0); }
+LI(glEvalCoord2f) { return evaluate(g,true,argf(c,0),argf(c,1)); }
+LI(glEvalCoord2d) { return evaluate(g,true,argd(c,0),argd(c,1)); }
+LVI(glEvalCoord1fv,0,4) { return evaluate(g,false,*P(float,0),0); }
+LVI(glEvalCoord1dv,0,8) { return evaluate(g,false,*P(double,0),0); }
+LVI(glEvalCoord2fv,0,8) { return evaluate(g,true,P(float,0)[0],P(float,0)[1]); }
+LVI(glEvalCoord2dv,0,16) { return evaluate(g,true,P(double,0)[0],P(double,0)[1]); }
 static u64 point(GL *g,bool two,int i,int j) {
     double (*v)[2]=g->grid[two];
     return evaluate(g,two,v[0][0]+i*v[0][1],v[1][0]+j*v[1][1]);
 }
-L(glEvalPoint1) { return point(g,false,I32(0),0); }
-L(glEvalPoint2) { return point(g,true,I32(0),I32(1)); }
+LI(glEvalPoint1) { return point(g,false,I32(0),0); }
+LI(glEvalPoint2) { return point(g,true,I32(0),I32(1)); }
 static u64 mesh(Cpu *c,GL *g,bool two) {
     u32 mode=U32(0);
     if (mode<0x1b00 || mode>(two?0x1b02u:0x1b01u)) { err(g,0x500); return 0; }

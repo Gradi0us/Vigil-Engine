@@ -144,12 +144,6 @@ ERR(no_video, 0x80004001u) ERR(no_opm, 0xC0262500u) // không có bộ giải m�
 
 // ======== opengl32: các dạng tham số khác của hàm nt_gl.c đã có. Gọi qua cửa thường nên danh sách lệnh (glNewList) vẫn ghi được ========
 static u64 gl_f(Cpu *c, const char *name, float x, float y, float z, float w) { float v[4] = { x, y, z, w }; for (int i = 0; i < 4; i++) { memset(&c->x[i], 0, 16); c->x[i].f[0] = v[i]; } CALL("opengl32", name, 0, 0, 0, 0); return 0; }
-#define RPOS(sfx, T, n) F(glRasterPos##n##sfx##v) { const T *p = P(T, 0); return gl_f(c, "glRasterPos2f", (float)p[0], (float)p[1], 0, 1); }
-RPOS(d, double, 2) RPOS(f, float, 2) RPOS(i, i32, 2) RPOS(s, i16, 2) RPOS(d, double, 3) RPOS(f, float, 3) RPOS(i, i32, 3) RPOS(s, i16, 3) RPOS(d, double, 4) RPOS(f, float, 4) RPOS(i, i32, 4) RPOS(s, i16, 4)
-F(glRasterPos2d) { return gl_f(c, "glRasterPos2f", (float)argd(c, 0), (float)argd(c, 1), 0, 1); } F(glRasterPos3f) { return gl_f(c, "glRasterPos2f", argf(c, 0), argf(c, 1), 0, 1); } F(glRasterPos3i) { return gl_f(c, "glRasterPos2f", (float)I32(0), (float)I32(1), 0, 1); } F(glRasterPos2s) { return gl_f(c, "glRasterPos2f", (i16)arg(c, 0), (i16)arg(c, 1), 0, 1); }
-F(glRectd) { return gl_f(c, "glRectf", (float)argd(c, 0), (float)argd(c, 1), (float)argd(c, 2), (float)argd(c, 3)); } F(glRecti) { return gl_f(c, "glRectf", (float)I32(0), (float)I32(1), (float)I32(2), (float)I32(3)); } F(glRects) { return gl_f(c, "glRectf", (i16)arg(c, 0), (i16)arg(c, 1), (i16)arg(c, 2), (i16)arg(c, 3)); }
-#define RECTV(sfx, T) F(glRect##sfx##v) { const T *a = P(T, 0), *b = P(T, 1); return gl_f(c, "glRectf", (float)a[0], (float)a[1], (float)b[0], (float)b[1]); }
-RECTV(d, double) RECTV(f, float) RECTV(i, i32) RECTV(s, i16)
 #define TEX1(sfx, e) F(glTexCoord1##sfx) { return gl_f(c, "glTexCoord2f", (float)(e), 0, 0, 1); }
 TEX1(dv, *P(double, 0)) TEX1(fv, *P(float, 0)) TEX1(i, I32(0)) TEX1(iv, *P(i32, 0)) TEX1(s, (i16)arg(c, 0)) TEX1(sv, *P(i16, 0))
 static float unit_i(i32 v) { return (float)((2.0 * v + 1) / 4294967295.0); } // màu dạng số nguyên trải ra [-1, 1]
@@ -157,16 +151,11 @@ F(glMaterialiv) { const i32 *p = P(i32, 2); float v[4]; u32 k = U32(1); int n = 
 F(glLightModeliv) { const i32 *p = P(i32, 1); float v[4]; u32 k = U32(0); for (int i = 0; i < (k == 0x0B53 ? 4 : 1); i++) v[i] = k == 0x0B53 ? unit_i(p[i]) : (float)p[i]; return CALL("opengl32", "glLightModelfv", k, (u64)v); }
 #define GENV(sfx, T) F(glTexGen##sfx) { const T *p = P(T, 2); float v[4]; for (int i = 0; i < (U32(1) == 0x2500 ? 1 : 4); i++) v[i] = (float)p[i]; return CALL("opengl32", "glTexGenfv", U32(0), U32(1), (u64)v); }
 GENV(dv, double) GENV(iv, i32) F(glTexGend) { float v = (float)argd(c, 2); return CALL("opengl32", "glTexGenfv", U32(0), U32(1), (u64)&v); }
-F(glAreTexturesResident) { return 1; } // GPU điện thoại dùng chung RAM: ảnh nào cũng ở sẵn
-F(gl_index) { return 0; } // chế độ bảng màu: định dạng điểm ảnh của engine đều là RGBA, khi đó OpenGL cho các hàm này không tác dụng
 F(wgl_no_layer) { return 0; } // không có lớp phủ
-#define GI(n) { "opengl32", #n, f_gl_index, NULL },
 #define GW(n) { "opengl32", #n, f_wgl_no_layer, NULL },
 #define G(n) T("opengl32", n)
-#define GL_ROWS G(glRasterPos2dv) G(glRasterPos2fv) G(glRasterPos2iv) G(glRasterPos2sv) G(glRasterPos3dv) G(glRasterPos3fv) G(glRasterPos3iv) G(glRasterPos3sv) G(glRasterPos4dv) G(glRasterPos4fv) G(glRasterPos4iv) G(glRasterPos4sv) G(glRasterPos2d) G(glRasterPos2s) G(glRasterPos3f) G(glRasterPos3i) \
-    { "opengl32", "glRasterPos3d", f_glRasterPos2d, NULL }, { "opengl32", "glRasterPos4d", f_glRasterPos2d, NULL }, { "opengl32", "glRasterPos4f", f_glRasterPos3f, NULL }, { "opengl32", "glRasterPos4i", f_glRasterPos3i, NULL }, { "opengl32", "glRasterPos3s", f_glRasterPos2s, NULL }, { "opengl32", "glRasterPos4s", f_glRasterPos2s, NULL }, \
-    G(glRectd) G(glRecti) G(glRects) G(glRectdv) G(glRectfv) G(glRectiv) G(glRectsv) G(glTexCoord1dv) G(glTexCoord1fv) G(glTexCoord1i) G(glTexCoord1iv) G(glTexCoord1s) G(glTexCoord1sv) G(glMaterialiv) G(glLightModeliv) G(glTexGendv) G(glTexGeniv) G(glTexGend) G(glAreTexturesResident) \
-    GI(glIndexd) GI(glIndexdv) GI(glIndexf) GI(glIndexfv) GI(glIndexi) GI(glIndexiv) GI(glIndexs) GI(glIndexsv) GI(glIndexub) GI(glIndexubv) GI(glIndexMask) GI(glClearIndex) GW(wglDescribeLayerPlane) GW(wglGetLayerPaletteEntries) GW(wglSetLayerPaletteEntries) GW(wglRealizeLayerPalette) GW(wglGetDefaultProcAddress)
+#define GL_ROWS G(glTexCoord1dv) G(glTexCoord1fv) G(glTexCoord1i) G(glTexCoord1iv) G(glTexCoord1s) G(glTexCoord1sv) G(glMaterialiv) G(glLightModeliv) G(glTexGendv) G(glTexGeniv) G(glTexGend) \
+    GW(wglDescribeLayerPlane) GW(wglGetLayerPaletteEntries) GW(wglSetLayerPaletteEntries) GW(wglRealizeLayerPalette) GW(wglGetDefaultProcAddress)
 
 // msacm32 nằm ở nt_them_mang2_phim.c
 #define ACM_DECL(n) u64 m_##n(Cpu *c);

@@ -12,6 +12,7 @@
 #define VK_ERROR_EXTENSION_NOT_PRESENT -7
 #define VK_ERROR_INCOMPATIBLE_DRIVER -9
 #define VK_ERROR_INITIALIZATION_FAILED -3
+#define VK_ERROR_MEMORY_MAP_FAILED -5
 #define VK_ERROR_NATIVE_WINDOW_IN_USE_KHR -1000000001
 #define VK_ERROR_OUT_OF_DATE_KHR -1000001004
 #define VK_ERROR_OUT_OF_DEVICE_MEMORY -2
@@ -66,11 +67,17 @@
 #define VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO 1000147000
 #define VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER 45
 #define VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR 1000060008
+#define VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT 1000178000
 #define VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE 6
 #define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO 5
 #define VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO 1000127001
+#define VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT 1000178001
+#define VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR 1000271000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT 1000178002
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 1000059000
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR 1000294001
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR 1000248000
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 1000059001
 #define VK_STRUCTURE_TYPE_PRESENT_ID_KHR 1000294000
 #define VK_STRUCTURE_TYPE_SUBMIT_INFO 4
 #define VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT 1000255000
@@ -172,6 +179,9 @@ typedef struct VkImageMemoryBarrier { VkStructureType sType; const void* pNext; 
 _Static_assert(sizeof(VkImageMemoryBarrier) == 72, "VkImageMemoryBarrier");
 typedef struct VkImageSwapchainCreateInfoKHR { VkStructureType sType; const void* pNext; VkSwapchainKHR swapchain; } VkImageSwapchainCreateInfoKHR;
 _Static_assert(sizeof(VkImageSwapchainCreateInfoKHR) == 24, "VkImageSwapchainCreateInfoKHR");
+typedef u32 VkExternalMemoryHandleTypeFlagBits;
+typedef struct VkImportMemoryHostPointerInfoEXT { VkStructureType sType; const void* pNext; VkExternalMemoryHandleTypeFlagBits handleType; void* pHostPointer; } VkImportMemoryHostPointerInfoEXT;
+_Static_assert(sizeof(VkImportMemoryHostPointerInfoEXT) == 32, "VkImportMemoryHostPointerInfoEXT");
 typedef u64 VkInstance;
 typedef u32 VkInstanceCreateFlags;
 typedef struct VkInstanceCreateInfo { VkStructureType sType; const void* pNext; VkInstanceCreateFlags flags; const void* pApplicationInfo; uint32_t enabledLayerCount; const char* const* ppEnabledLayerNames; uint32_t enabledExtensionCount; const char* const* ppEnabledExtensionNames; } VkInstanceCreateInfo;
@@ -182,8 +192,15 @@ typedef struct VkMemoryAllocateInfo { VkStructureType sType; const void* pNext; 
 _Static_assert(sizeof(VkMemoryAllocateInfo) == 32, "VkMemoryAllocateInfo");
 typedef struct VkMemoryDedicatedAllocateInfo { VkStructureType sType; const void* pNext; VkImage image; VkBuffer buffer; } VkMemoryDedicatedAllocateInfo;
 _Static_assert(sizeof(VkMemoryDedicatedAllocateInfo) == 32, "VkMemoryDedicatedAllocateInfo");
+typedef struct VkMemoryHostPointerPropertiesEXT { VkStructureType sType; void* pNext; uint32_t memoryTypeBits; } VkMemoryHostPointerPropertiesEXT;
+_Static_assert(sizeof(VkMemoryHostPointerPropertiesEXT) == 24, "VkMemoryHostPointerPropertiesEXT");
+typedef u32 VkMemoryMapFlags;
+typedef struct VkMemoryMapInfoKHR { VkStructureType sType; const void* pNext; VkMemoryMapFlags flags; VkDeviceMemory memory; VkDeviceSize offset; VkDeviceSize size; } VkMemoryMapInfoKHR;
+_Static_assert(sizeof(VkMemoryMapInfoKHR) == 48, "VkMemoryMapInfoKHR");
 typedef struct VkMemoryRequirements { VkDeviceSize size; VkDeviceSize alignment; uint32_t memoryTypeBits; } VkMemoryRequirements;
 _Static_assert(sizeof(VkMemoryRequirements) == 24, "VkMemoryRequirements");
+typedef struct VkPhysicalDeviceExternalMemoryHostPropertiesEXT { VkStructureType sType; void* pNext; VkDeviceSize minImportedHostPointerAlignment; } VkPhysicalDeviceExternalMemoryHostPropertiesEXT;
+_Static_assert(sizeof(VkPhysicalDeviceExternalMemoryHostPropertiesEXT) == 24, "VkPhysicalDeviceExternalMemoryHostPropertiesEXT");
 typedef u32 VkBool32;
 typedef struct VkPhysicalDeviceFeatures { VkBool32 robustBufferAccess; VkBool32 fullDrawIndexUint32; VkBool32 imageCubeArray; VkBool32 independentBlend; VkBool32 geometryShader; VkBool32 tessellationShader; VkBool32 sampleRateShading; VkBool32 dualSrcBlend; VkBool32 logicOp; VkBool32 multiDrawIndirect; VkBool32 drawIndirectFirstInstance; VkBool32 depthClamp; VkBool32 depthBiasClamp; VkBool32 fillModeNonSolid; VkBool32 depthBounds; VkBool32 wideLines; VkBool32 largePoints; VkBool32 alphaToOne; VkBool32 multiViewport; VkBool32 samplerAnisotropy; VkBool32 textureCompressionETC2; VkBool32 textureCompressionASTC_LDR; VkBool32 textureCompressionBC; VkBool32 occlusionQueryPrecise; VkBool32 pipelineStatisticsQuery; VkBool32 vertexPipelineStoresAndAtomics; VkBool32 fragmentStoresAndAtomics; VkBool32 shaderTessellationAndGeometryPointSize; VkBool32 shaderImageGatherExtended; VkBool32 shaderStorageImageExtendedFormats; VkBool32 shaderStorageImageMultisample; VkBool32 shaderStorageImageReadWithoutFormat; VkBool32 shaderStorageImageWriteWithoutFormat; VkBool32 shaderUniformBufferArrayDynamicIndexing; VkBool32 shaderSampledImageArrayDynamicIndexing; VkBool32 shaderStorageBufferArrayDynamicIndexing; VkBool32 shaderStorageImageArrayDynamicIndexing; VkBool32 shaderClipDistance; VkBool32 shaderCullDistance; VkBool32 shaderFloat64; VkBool32 shaderInt64; VkBool32 shaderInt16; VkBool32 shaderResourceResidency; VkBool32 shaderResourceMinLod; VkBool32 sparseBinding; VkBool32 sparseResidencyBuffer; VkBool32 sparseResidencyImage2D; VkBool32 sparseResidencyImage3D; VkBool32 sparseResidency2Samples; VkBool32 sparseResidency4Samples; VkBool32 sparseResidency8Samples; VkBool32 sparseResidency16Samples; VkBool32 sparseResidencyAliased; VkBool32 variableMultisampleRate; VkBool32 inheritedQueries; } VkPhysicalDeviceFeatures;
 _Static_assert(sizeof(VkPhysicalDeviceFeatures) == 220, "VkPhysicalDeviceFeatures");
@@ -209,6 +226,8 @@ typedef struct VkPhysicalDeviceSparseProperties { VkBool32 residencyStandard2DBl
 _Static_assert(sizeof(VkPhysicalDeviceSparseProperties) == 20, "VkPhysicalDeviceSparseProperties");
 typedef struct VkPhysicalDeviceProperties { uint32_t apiVersion; uint32_t driverVersion; uint32_t vendorID; uint32_t deviceID; VkPhysicalDeviceType deviceType; char deviceName[256]; uint8_t pipelineCacheUUID[16]; VkPhysicalDeviceLimits limits; VkPhysicalDeviceSparseProperties sparseProperties; } VkPhysicalDeviceProperties;
 _Static_assert(sizeof(VkPhysicalDeviceProperties) == 824, "VkPhysicalDeviceProperties");
+typedef struct VkPhysicalDeviceProperties2 { VkStructureType sType; void* pNext; VkPhysicalDeviceProperties properties; } VkPhysicalDeviceProperties2;
+_Static_assert(sizeof(VkPhysicalDeviceProperties2) == 840, "VkPhysicalDeviceProperties2");
 typedef u64 VkSurfaceKHR;
 typedef struct VkPhysicalDeviceSurfaceInfo2KHR { VkStructureType sType; const void* pNext; VkSurfaceKHR surface; } VkPhysicalDeviceSurfaceInfo2KHR;
 _Static_assert(sizeof(VkPhysicalDeviceSurfaceInfo2KHR) == 24, "VkPhysicalDeviceSurfaceInfo2KHR");
@@ -255,7 +274,6 @@ typedef struct VkMemoryBarrier { VkStructureType sType; const void* pNext; VkAcc
 _Static_assert(sizeof(VkMemoryBarrier) == 24, "VkMemoryBarrier");
 typedef u64 VkPhysicalDevice;
 typedef u64 VkQueue;
-typedef u32 VkMemoryMapFlags;
 typedef struct VkBindSparseInfo { VkStructureType sType; const void* pNext; uint32_t waitSemaphoreCount; const VkSemaphore* pWaitSemaphores; uint32_t bufferBindCount; const void* pBufferBinds; uint32_t imageOpaqueBindCount; const void* pImageOpaqueBinds; uint32_t imageBindCount; const void* pImageBinds; uint32_t signalSemaphoreCount; const VkSemaphore* pSignalSemaphores; } VkBindSparseInfo;
 _Static_assert(sizeof(VkBindSparseInfo) == 96, "VkBindSparseInfo");
 typedef u32 VkSubmitFlags;
@@ -299,11 +317,13 @@ typedef void (*PFN_vkGetBufferMemoryRequirements)(VkDevice device, VkBuffer buff
 typedef void (*PFN_vkGetDeviceQueue)(VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue);
 typedef void (*PFN_vkGetDeviceQueue2)(VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue);
 typedef void (*PFN_vkGetImageMemoryRequirements)(VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements);
+typedef VkResult (*PFN_vkGetMemoryHostPointerPropertiesEXT)(VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, const void* pHostPointer, VkMemoryHostPointerPropertiesEXT* pMemoryHostPointerProperties);
 typedef void (*PFN_vkGetPhysicalDeviceFeatures2)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures);
 typedef void (*PFN_vkGetPhysicalDeviceFeatures2KHR)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures);
 typedef void (*PFN_vkGetPhysicalDeviceFormatProperties)(VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties* pFormatProperties);
 typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties);
 typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties);
+typedef void (*PFN_vkGetPhysicalDeviceProperties2)(VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties);
 typedef void (*PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount, VkQueueFamilyProperties* pQueueFamilyProperties);
 typedef VkResult (*PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* pSurfaceCapabilities);
 typedef VkResult (*PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, uint32_t* pSurfaceFormatCount, VkSurfaceFormatKHR* pSurfaceFormats);
@@ -312,6 +332,7 @@ typedef VkResult (*PFN_vkGetPhysicalDeviceSurfaceSupportKHR)(VkPhysicalDevice ph
 typedef VkResult (*PFN_vkGetSwapchainImagesKHR)(VkDevice device, VkSwapchainKHR swapchain, uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages);
 typedef VkResult (*PFN_vkInvalidateMappedMemoryRanges)(VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges);
 typedef VkResult (*PFN_vkMapMemory)(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkMemoryMapFlags flags, void** ppData);
+typedef VkResult (*PFN_vkMapMemory2KHR)(VkDevice device, const VkMemoryMapInfoKHR* pMemoryMapInfo, void** ppData);
 typedef VkResult (*PFN_vkQueueBindSparse)(VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence);
 typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
 typedef VkResult (*PFN_vkQueueSubmit)(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence);
@@ -319,6 +340,7 @@ typedef VkResult (*PFN_vkQueueSubmit2)(VkQueue queue, uint32_t submitCount, cons
 typedef VkResult (*PFN_vkQueueSubmit2KHR)(VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence);
 typedef VkResult (*PFN_vkQueueWaitIdle)(VkQueue queue);
 typedef VkResult (*PFN_vkResetFences)(VkDevice device, uint32_t fenceCount, const VkFence* pFences);
+typedef void (*PFN_vkUnmapMemory)(VkDevice device, VkDeviceMemory memory);
 typedef VkResult (*PFN_vkWaitForFences)(VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout);
 typedef VkResult (*PFN_vkWaitForPresentKHR)(VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout);
 
@@ -1399,6 +1421,7 @@ static u64 h_vkQueueSubmit(Cpu *c);
 static u64 h_vkQueueWaitIdle(Cpu *c);
 static u64 h_vkAllocateMemory(Cpu *c);
 static u64 h_vkFreeMemory(Cpu *c);
+static u64 h_vkMapMemory(Cpu *c);
 static u64 h_vkQueueBindSparse(Cpu *c);
 static u64 h_vkCreateImage(Cpu *c);
 static u64 h_vkEnumerateInstanceVersion(Cpu *c);
@@ -1431,7 +1454,9 @@ static u64 h_vkCreateDebugUtilsMessengerEXT(Cpu *c);
 static u64 h_vkDestroyDebugUtilsMessengerEXT(Cpu *c);
 static u64 h_vkBindImageMemory2KHR(Cpu *c);
 static u64 h_vkWaitForPresentKHR(Cpu *c);
+static u64 h_vkMapMemory2KHR(Cpu *c);
 static u64 h_vkQueueSubmit2KHR(Cpu *c);
+static u64 h_vkMapMemory2(Cpu *c);
 static u64 t_vkEnumeratePhysicalDevices(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u64, u64))FN(vkEnumeratePhysicalDevices))(arg(c, 0), arg(c, 1), arg(c, 2)); fp_leave(fp); return v; }
 static u64 t_vkGetPhysicalDeviceFeatures(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64))FN(vkGetPhysicalDeviceFeatures))(arg(c, 0), arg(c, 1)); fp_leave(fp); return 0; }
 static u64 t_vkGetPhysicalDeviceFormatProperties(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u32, u64))FN(vkGetPhysicalDeviceFormatProperties))(arg(c, 0), (u32)arg(c, 1), arg(c, 2)); fp_leave(fp); return 0; }
@@ -1440,7 +1465,6 @@ static u64 t_vkGetPhysicalDeviceProperties(Cpu *c) { u64 fp = fp_enter(); ((void
 static u64 t_vkGetPhysicalDeviceQueueFamilyProperties(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64, u64))FN(vkGetPhysicalDeviceQueueFamilyProperties))(arg(c, 0), arg(c, 1), arg(c, 2)); fp_leave(fp); return 0; }
 static u64 t_vkGetPhysicalDeviceMemoryProperties(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64))FN(vkGetPhysicalDeviceMemoryProperties))(arg(c, 0), arg(c, 1)); fp_leave(fp); return 0; }
 static u64 t_vkDeviceWaitIdle(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64))FN(vkDeviceWaitIdle))(arg(c, 0)); fp_leave(fp); return v; }
-static u64 t_vkMapMemory(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u64, u64, u64, u32, u64))FN(vkMapMemory))(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), (u32)arg(c, 4), arg(c, 5)); fp_leave(fp); return v; }
 static u64 t_vkUnmapMemory(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64))FN(vkUnmapMemory))(arg(c, 0), arg(c, 1)); fp_leave(fp); return 0; }
 static u64 t_vkFlushMappedMemoryRanges(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u32, u64))FN(vkFlushMappedMemoryRanges))(arg(c, 0), (u32)arg(c, 1), arg(c, 2)); fp_leave(fp); return v; }
 static u64 t_vkInvalidateMappedMemoryRanges(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u32, u64))FN(vkInvalidateMappedMemoryRanges))(arg(c, 0), (u32)arg(c, 1), arg(c, 2)); fp_leave(fp); return v; }
@@ -1840,7 +1864,6 @@ static u64 t_vkCopyImageToMemoryEXT(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)
 static u64 t_vkCopyImageToImageEXT(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u64))FN(vkCopyImageToImageEXT))(arg(c, 0), arg(c, 1)); fp_leave(fp); return v; }
 static u64 t_vkTransitionImageLayoutEXT(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u32, u64))FN(vkTransitionImageLayoutEXT))(arg(c, 0), (u32)arg(c, 1), arg(c, 2)); fp_leave(fp); return v; }
 static u64 t_vkGetImageSubresourceLayout2EXT(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64, u64, u64))FN(vkGetImageSubresourceLayout2EXT))(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3)); fp_leave(fp); return 0; }
-static u64 t_vkMapMemory2KHR(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u64, u64))FN(vkMapMemory2KHR))(arg(c, 0), arg(c, 1), arg(c, 2)); fp_leave(fp); return v; }
 static u64 t_vkUnmapMemory2KHR(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u64))FN(vkUnmapMemory2KHR))(arg(c, 0), arg(c, 1)); fp_leave(fp); return v; }
 static u64 t_vkGetGeneratedCommandsMemoryRequirementsNV(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64, u64))FN(vkGetGeneratedCommandsMemoryRequirementsNV))(arg(c, 0), arg(c, 1), arg(c, 2)); fp_leave(fp); return 0; }
 static u64 t_vkCmdPreprocessGeneratedCommandsNV(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64))FN(vkCmdPreprocessGeneratedCommandsNV))(arg(c, 0), arg(c, 1)); fp_leave(fp); return 0; }
@@ -1992,7 +2015,6 @@ static u64 t_vkCmdPushDescriptorSet2KHR(Cpu *c) { u64 fp = fp_enter(); ((void (*
 static u64 t_vkCmdPushDescriptorSetWithTemplate2KHR(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64))FN(vkCmdPushDescriptorSetWithTemplate2KHR))(arg(c, 0), arg(c, 1)); fp_leave(fp); return 0; }
 static u64 t_vkCmdSetDescriptorBufferOffsets2EXT(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64))FN(vkCmdSetDescriptorBufferOffsets2EXT))(arg(c, 0), arg(c, 1)); fp_leave(fp); return 0; }
 static u64 t_vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64))FN(vkCmdBindDescriptorBufferEmbeddedSamplers2EXT))(arg(c, 0), arg(c, 1)); fp_leave(fp); return 0; }
-static u64 t_vkMapMemory2(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u64, u64))FN(vkMapMemory2))(arg(c, 0), arg(c, 1), arg(c, 2)); fp_leave(fp); return v; }
 static u64 t_vkUnmapMemory2(Cpu *c) { u64 fp = fp_enter(); u64 v = (u32)((i32 (*)(u64, u64))FN(vkUnmapMemory2))(arg(c, 0), arg(c, 1)); fp_leave(fp); return v; }
 static u64 t_vkCmdBindIndexBuffer2(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64, u64, u64, u32))FN(vkCmdBindIndexBuffer2))(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), (u32)arg(c, 4)); fp_leave(fp); return 0; }
 static u64 t_vkGetRenderingAreaGranularity(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u64, u64, u64))FN(vkGetRenderingAreaGranularity))(arg(c, 0), arg(c, 1), arg(c, 2)); fp_leave(fp); return 0; }
@@ -2034,7 +2056,7 @@ static u64 t_vkCmdSetLineStippleKHR(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u6
     { "vulkan-1", "vkDeviceWaitIdle", t_vkDeviceWaitIdle, NULL }, \
     { "vulkan-1", "vkAllocateMemory", h_vkAllocateMemory, NULL }, \
     { "vulkan-1", "vkFreeMemory", h_vkFreeMemory, NULL }, \
-    { "vulkan-1", "vkMapMemory", t_vkMapMemory, NULL }, \
+    { "vulkan-1", "vkMapMemory", h_vkMapMemory, NULL }, \
     { "vulkan-1", "vkUnmapMemory", t_vkUnmapMemory, NULL }, \
     { "vulkan-1", "vkFlushMappedMemoryRanges", t_vkFlushMappedMemoryRanges, NULL }, \
     { "vulkan-1", "vkInvalidateMappedMemoryRanges", t_vkInvalidateMappedMemoryRanges, NULL }, \
@@ -2248,378 +2270,378 @@ static u64 t_vkCmdSetLineStippleKHR(Cpu *c) { u64 fp = fp_enter(); ((void (*)(u6
     { "vulkan-1", "vkGetDisplayPlaneCapabilitiesKHR", t_vkGetDisplayPlaneCapabilitiesKHR, NULL }, \
     { "vulkan-1", "vkCreateWin32SurfaceKHR", h_vkCreateWin32SurfaceKHR, NULL }, \
     { "vulkan-1", "vkGetPhysicalDeviceWin32PresentationSupportKHR", h_vkGetPhysicalDeviceWin32PresentationSupportKHR, NULL }, \
-    { "vulkan-1", "vkCreateDebugReportCallbackEXT", h_vkCreateDebugReportCallbackEXT, NULL }, \
-    { "vulkan-1", "vkDestroyDebugReportCallbackEXT", h_vkDestroyDebugReportCallbackEXT, NULL }, \
-    { "vulkan-1", "vkDebugReportMessageEXT", t_vkDebugReportMessageEXT, NULL }, \
-    { "vulkan-1", "vkDebugMarkerSetObjectTagEXT", t_vkDebugMarkerSetObjectTagEXT, NULL }, \
-    { "vulkan-1", "vkDebugMarkerSetObjectNameEXT", t_vkDebugMarkerSetObjectNameEXT, NULL }, \
-    { "vulkan-1", "vkCmdDebugMarkerBeginEXT", t_vkCmdDebugMarkerBeginEXT, NULL }, \
-    { "vulkan-1", "vkCmdDebugMarkerEndEXT", t_vkCmdDebugMarkerEndEXT, NULL }, \
-    { "vulkan-1", "vkCmdDebugMarkerInsertEXT", t_vkCmdDebugMarkerInsertEXT, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceVideoCapabilitiesKHR", t_vkGetPhysicalDeviceVideoCapabilitiesKHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceVideoFormatPropertiesKHR", t_vkGetPhysicalDeviceVideoFormatPropertiesKHR, NULL }, \
-    { "vulkan-1", "vkCreateVideoSessionKHR", t_vkCreateVideoSessionKHR, NULL }, \
-    { "vulkan-1", "vkDestroyVideoSessionKHR", t_vkDestroyVideoSessionKHR, NULL }, \
-    { "vulkan-1", "vkGetVideoSessionMemoryRequirementsKHR", t_vkGetVideoSessionMemoryRequirementsKHR, NULL }, \
-    { "vulkan-1", "vkBindVideoSessionMemoryKHR", t_vkBindVideoSessionMemoryKHR, NULL }, \
-    { "vulkan-1", "vkCreateVideoSessionParametersKHR", t_vkCreateVideoSessionParametersKHR, NULL }, \
-    { "vulkan-1", "vkUpdateVideoSessionParametersKHR", t_vkUpdateVideoSessionParametersKHR, NULL }, \
-    { "vulkan-1", "vkDestroyVideoSessionParametersKHR", t_vkDestroyVideoSessionParametersKHR, NULL }, \
-    { "vulkan-1", "vkCmdBeginVideoCodingKHR", t_vkCmdBeginVideoCodingKHR, NULL }, \
-    { "vulkan-1", "vkCmdEndVideoCodingKHR", t_vkCmdEndVideoCodingKHR, NULL }, \
-    { "vulkan-1", "vkCmdControlVideoCodingKHR", t_vkCmdControlVideoCodingKHR, NULL }, \
-    { "vulkan-1", "vkCmdDecodeVideoKHR", t_vkCmdDecodeVideoKHR, NULL }, \
-    { "vulkan-1", "vkCmdBindTransformFeedbackBuffersEXT", t_vkCmdBindTransformFeedbackBuffersEXT, NULL }, \
-    { "vulkan-1", "vkCmdBeginTransformFeedbackEXT", t_vkCmdBeginTransformFeedbackEXT, NULL }, \
-    { "vulkan-1", "vkCmdEndTransformFeedbackEXT", t_vkCmdEndTransformFeedbackEXT, NULL }, \
-    { "vulkan-1", "vkCmdBeginQueryIndexedEXT", t_vkCmdBeginQueryIndexedEXT, NULL }, \
-    { "vulkan-1", "vkCmdEndQueryIndexedEXT", t_vkCmdEndQueryIndexedEXT, NULL }, \
-    { "vulkan-1", "vkCmdDrawIndirectByteCountEXT", t_vkCmdDrawIndirectByteCountEXT, NULL }, \
-    { "vulkan-1", "vkCreateCuModuleNVX", t_vkCreateCuModuleNVX, NULL }, \
-    { "vulkan-1", "vkCreateCuFunctionNVX", t_vkCreateCuFunctionNVX, NULL }, \
-    { "vulkan-1", "vkDestroyCuModuleNVX", t_vkDestroyCuModuleNVX, NULL }, \
-    { "vulkan-1", "vkDestroyCuFunctionNVX", t_vkDestroyCuFunctionNVX, NULL }, \
-    { "vulkan-1", "vkCmdCuLaunchKernelNVX", t_vkCmdCuLaunchKernelNVX, NULL }, \
-    { "vulkan-1", "vkGetImageViewHandleNVX", t_vkGetImageViewHandleNVX, NULL }, \
-    { "vulkan-1", "vkGetImageViewAddressNVX", t_vkGetImageViewAddressNVX, NULL }, \
-    { "vulkan-1", "vkCmdDrawIndirectCountAMD", t_vkCmdDrawIndirectCountAMD, NULL }, \
-    { "vulkan-1", "vkCmdDrawIndexedIndirectCountAMD", t_vkCmdDrawIndexedIndirectCountAMD, NULL }, \
-    { "vulkan-1", "vkGetShaderInfoAMD", t_vkGetShaderInfoAMD, NULL }, \
-    { "vulkan-1", "vkCmdBeginRenderingKHR", t_vkCmdBeginRenderingKHR, NULL }, \
-    { "vulkan-1", "vkCmdEndRenderingKHR", t_vkCmdEndRenderingKHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceExternalImageFormatPropertiesNV", t_vkGetPhysicalDeviceExternalImageFormatPropertiesNV, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceFeatures2KHR", h_vkGetPhysicalDeviceFeatures2KHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceProperties2KHR", t_vkGetPhysicalDeviceProperties2KHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceFormatProperties2KHR", t_vkGetPhysicalDeviceFormatProperties2KHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceImageFormatProperties2KHR", t_vkGetPhysicalDeviceImageFormatProperties2KHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceQueueFamilyProperties2KHR", t_vkGetPhysicalDeviceQueueFamilyProperties2KHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceMemoryProperties2KHR", t_vkGetPhysicalDeviceMemoryProperties2KHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceSparseImageFormatProperties2KHR", t_vkGetPhysicalDeviceSparseImageFormatProperties2KHR, NULL }, \
-    { "vulkan-1", "vkGetDeviceGroupPeerMemoryFeaturesKHR", t_vkGetDeviceGroupPeerMemoryFeaturesKHR, NULL }, \
-    { "vulkan-1", "vkCmdSetDeviceMaskKHR", t_vkCmdSetDeviceMaskKHR, NULL }, \
-    { "vulkan-1", "vkCmdDispatchBaseKHR", t_vkCmdDispatchBaseKHR, NULL }, \
-    { "vulkan-1", "vkTrimCommandPoolKHR", t_vkTrimCommandPoolKHR, NULL }, \
-    { "vulkan-1", "vkEnumeratePhysicalDeviceGroupsKHR", t_vkEnumeratePhysicalDeviceGroupsKHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceExternalBufferPropertiesKHR", t_vkGetPhysicalDeviceExternalBufferPropertiesKHR, NULL }, \
-    { "vulkan-1", "vkGetMemoryFdKHR", t_vkGetMemoryFdKHR, NULL }, \
-    { "vulkan-1", "vkGetMemoryFdPropertiesKHR", t_vkGetMemoryFdPropertiesKHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR", t_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR, NULL }, \
-    { "vulkan-1", "vkImportSemaphoreWin32HandleKHR", t_vkImportSemaphoreWin32HandleKHR, NULL }, \
-    { "vulkan-1", "vkImportSemaphoreFdKHR", t_vkImportSemaphoreFdKHR, NULL }, \
-    { "vulkan-1", "vkGetSemaphoreFdKHR", t_vkGetSemaphoreFdKHR, NULL }, \
-    { "vulkan-1", "vkCmdPushDescriptorSetKHR", t_vkCmdPushDescriptorSetKHR, NULL }, \
-    { "vulkan-1", "vkCmdPushDescriptorSetWithTemplateKHR", t_vkCmdPushDescriptorSetWithTemplateKHR, NULL }, \
-    { "vulkan-1", "vkCmdBeginConditionalRenderingEXT", t_vkCmdBeginConditionalRenderingEXT, NULL }, \
-    { "vulkan-1", "vkCmdEndConditionalRenderingEXT", t_vkCmdEndConditionalRenderingEXT, NULL }, \
-    { "vulkan-1", "vkCreateDescriptorUpdateTemplateKHR", t_vkCreateDescriptorUpdateTemplateKHR, NULL }, \
-    { "vulkan-1", "vkDestroyDescriptorUpdateTemplateKHR", t_vkDestroyDescriptorUpdateTemplateKHR, NULL }, \
-    { "vulkan-1", "vkUpdateDescriptorSetWithTemplateKHR", t_vkUpdateDescriptorSetWithTemplateKHR, NULL }, \
-    { "vulkan-1", "vkCmdSetViewportWScalingNV", t_vkCmdSetViewportWScalingNV, NULL }, \
-    { "vulkan-1", "vkReleaseDisplayEXT", t_vkReleaseDisplayEXT, NULL }, \
-    { "vulkan-1", "vkDisplayPowerControlEXT", t_vkDisplayPowerControlEXT, NULL }, \
-    { "vulkan-1", "vkRegisterDeviceEventEXT", t_vkRegisterDeviceEventEXT, NULL }, \
-    { "vulkan-1", "vkRegisterDisplayEventEXT", t_vkRegisterDisplayEventEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDiscardRectangleEXT", t_vkCmdSetDiscardRectangleEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDiscardRectangleEnableEXT", t_vkCmdSetDiscardRectangleEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDiscardRectangleModeEXT", t_vkCmdSetDiscardRectangleModeEXT, NULL }, \
-    { "vulkan-1", "vkCreateRenderPass2KHR", t_vkCreateRenderPass2KHR, NULL }, \
-    { "vulkan-1", "vkCmdBeginRenderPass2KHR", t_vkCmdBeginRenderPass2KHR, NULL }, \
-    { "vulkan-1", "vkCmdNextSubpass2KHR", t_vkCmdNextSubpass2KHR, NULL }, \
-    { "vulkan-1", "vkCmdEndRenderPass2KHR", t_vkCmdEndRenderPass2KHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceExternalFencePropertiesKHR", t_vkGetPhysicalDeviceExternalFencePropertiesKHR, NULL }, \
-    { "vulkan-1", "vkImportFenceWin32HandleKHR", t_vkImportFenceWin32HandleKHR, NULL }, \
-    { "vulkan-1", "vkImportFenceFdKHR", t_vkImportFenceFdKHR, NULL }, \
-    { "vulkan-1", "vkGetFenceFdKHR", t_vkGetFenceFdKHR, NULL }, \
-    { "vulkan-1", "vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR", t_vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR", t_vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR, NULL }, \
-    { "vulkan-1", "vkAcquireProfilingLockKHR", t_vkAcquireProfilingLockKHR, NULL }, \
-    { "vulkan-1", "vkReleaseProfilingLockKHR", t_vkReleaseProfilingLockKHR, NULL }, \
+    { "vkext", "vkCreateDebugReportCallbackEXT", h_vkCreateDebugReportCallbackEXT, NULL }, \
+    { "vkext", "vkDestroyDebugReportCallbackEXT", h_vkDestroyDebugReportCallbackEXT, NULL }, \
+    { "vkext", "vkDebugReportMessageEXT", t_vkDebugReportMessageEXT, NULL }, \
+    { "vkext", "vkDebugMarkerSetObjectTagEXT", t_vkDebugMarkerSetObjectTagEXT, NULL }, \
+    { "vkext", "vkDebugMarkerSetObjectNameEXT", t_vkDebugMarkerSetObjectNameEXT, NULL }, \
+    { "vkext", "vkCmdDebugMarkerBeginEXT", t_vkCmdDebugMarkerBeginEXT, NULL }, \
+    { "vkext", "vkCmdDebugMarkerEndEXT", t_vkCmdDebugMarkerEndEXT, NULL }, \
+    { "vkext", "vkCmdDebugMarkerInsertEXT", t_vkCmdDebugMarkerInsertEXT, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceVideoCapabilitiesKHR", t_vkGetPhysicalDeviceVideoCapabilitiesKHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceVideoFormatPropertiesKHR", t_vkGetPhysicalDeviceVideoFormatPropertiesKHR, NULL }, \
+    { "vkext", "vkCreateVideoSessionKHR", t_vkCreateVideoSessionKHR, NULL }, \
+    { "vkext", "vkDestroyVideoSessionKHR", t_vkDestroyVideoSessionKHR, NULL }, \
+    { "vkext", "vkGetVideoSessionMemoryRequirementsKHR", t_vkGetVideoSessionMemoryRequirementsKHR, NULL }, \
+    { "vkext", "vkBindVideoSessionMemoryKHR", t_vkBindVideoSessionMemoryKHR, NULL }, \
+    { "vkext", "vkCreateVideoSessionParametersKHR", t_vkCreateVideoSessionParametersKHR, NULL }, \
+    { "vkext", "vkUpdateVideoSessionParametersKHR", t_vkUpdateVideoSessionParametersKHR, NULL }, \
+    { "vkext", "vkDestroyVideoSessionParametersKHR", t_vkDestroyVideoSessionParametersKHR, NULL }, \
+    { "vkext", "vkCmdBeginVideoCodingKHR", t_vkCmdBeginVideoCodingKHR, NULL }, \
+    { "vkext", "vkCmdEndVideoCodingKHR", t_vkCmdEndVideoCodingKHR, NULL }, \
+    { "vkext", "vkCmdControlVideoCodingKHR", t_vkCmdControlVideoCodingKHR, NULL }, \
+    { "vkext", "vkCmdDecodeVideoKHR", t_vkCmdDecodeVideoKHR, NULL }, \
+    { "vkext", "vkCmdBindTransformFeedbackBuffersEXT", t_vkCmdBindTransformFeedbackBuffersEXT, NULL }, \
+    { "vkext", "vkCmdBeginTransformFeedbackEXT", t_vkCmdBeginTransformFeedbackEXT, NULL }, \
+    { "vkext", "vkCmdEndTransformFeedbackEXT", t_vkCmdEndTransformFeedbackEXT, NULL }, \
+    { "vkext", "vkCmdBeginQueryIndexedEXT", t_vkCmdBeginQueryIndexedEXT, NULL }, \
+    { "vkext", "vkCmdEndQueryIndexedEXT", t_vkCmdEndQueryIndexedEXT, NULL }, \
+    { "vkext", "vkCmdDrawIndirectByteCountEXT", t_vkCmdDrawIndirectByteCountEXT, NULL }, \
+    { "vkext", "vkCreateCuModuleNVX", t_vkCreateCuModuleNVX, NULL }, \
+    { "vkext", "vkCreateCuFunctionNVX", t_vkCreateCuFunctionNVX, NULL }, \
+    { "vkext", "vkDestroyCuModuleNVX", t_vkDestroyCuModuleNVX, NULL }, \
+    { "vkext", "vkDestroyCuFunctionNVX", t_vkDestroyCuFunctionNVX, NULL }, \
+    { "vkext", "vkCmdCuLaunchKernelNVX", t_vkCmdCuLaunchKernelNVX, NULL }, \
+    { "vkext", "vkGetImageViewHandleNVX", t_vkGetImageViewHandleNVX, NULL }, \
+    { "vkext", "vkGetImageViewAddressNVX", t_vkGetImageViewAddressNVX, NULL }, \
+    { "vkext", "vkCmdDrawIndirectCountAMD", t_vkCmdDrawIndirectCountAMD, NULL }, \
+    { "vkext", "vkCmdDrawIndexedIndirectCountAMD", t_vkCmdDrawIndexedIndirectCountAMD, NULL }, \
+    { "vkext", "vkGetShaderInfoAMD", t_vkGetShaderInfoAMD, NULL }, \
+    { "vkext", "vkCmdBeginRenderingKHR", t_vkCmdBeginRenderingKHR, NULL }, \
+    { "vkext", "vkCmdEndRenderingKHR", t_vkCmdEndRenderingKHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceExternalImageFormatPropertiesNV", t_vkGetPhysicalDeviceExternalImageFormatPropertiesNV, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceFeatures2KHR", h_vkGetPhysicalDeviceFeatures2KHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceProperties2KHR", t_vkGetPhysicalDeviceProperties2KHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceFormatProperties2KHR", t_vkGetPhysicalDeviceFormatProperties2KHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceImageFormatProperties2KHR", t_vkGetPhysicalDeviceImageFormatProperties2KHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceQueueFamilyProperties2KHR", t_vkGetPhysicalDeviceQueueFamilyProperties2KHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceMemoryProperties2KHR", t_vkGetPhysicalDeviceMemoryProperties2KHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceSparseImageFormatProperties2KHR", t_vkGetPhysicalDeviceSparseImageFormatProperties2KHR, NULL }, \
+    { "vkext", "vkGetDeviceGroupPeerMemoryFeaturesKHR", t_vkGetDeviceGroupPeerMemoryFeaturesKHR, NULL }, \
+    { "vkext", "vkCmdSetDeviceMaskKHR", t_vkCmdSetDeviceMaskKHR, NULL }, \
+    { "vkext", "vkCmdDispatchBaseKHR", t_vkCmdDispatchBaseKHR, NULL }, \
+    { "vkext", "vkTrimCommandPoolKHR", t_vkTrimCommandPoolKHR, NULL }, \
+    { "vkext", "vkEnumeratePhysicalDeviceGroupsKHR", t_vkEnumeratePhysicalDeviceGroupsKHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceExternalBufferPropertiesKHR", t_vkGetPhysicalDeviceExternalBufferPropertiesKHR, NULL }, \
+    { "vkext", "vkGetMemoryFdKHR", t_vkGetMemoryFdKHR, NULL }, \
+    { "vkext", "vkGetMemoryFdPropertiesKHR", t_vkGetMemoryFdPropertiesKHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR", t_vkGetPhysicalDeviceExternalSemaphorePropertiesKHR, NULL }, \
+    { "vkext", "vkImportSemaphoreWin32HandleKHR", t_vkImportSemaphoreWin32HandleKHR, NULL }, \
+    { "vkext", "vkImportSemaphoreFdKHR", t_vkImportSemaphoreFdKHR, NULL }, \
+    { "vkext", "vkGetSemaphoreFdKHR", t_vkGetSemaphoreFdKHR, NULL }, \
+    { "vkext", "vkCmdPushDescriptorSetKHR", t_vkCmdPushDescriptorSetKHR, NULL }, \
+    { "vkext", "vkCmdPushDescriptorSetWithTemplateKHR", t_vkCmdPushDescriptorSetWithTemplateKHR, NULL }, \
+    { "vkext", "vkCmdBeginConditionalRenderingEXT", t_vkCmdBeginConditionalRenderingEXT, NULL }, \
+    { "vkext", "vkCmdEndConditionalRenderingEXT", t_vkCmdEndConditionalRenderingEXT, NULL }, \
+    { "vkext", "vkCreateDescriptorUpdateTemplateKHR", t_vkCreateDescriptorUpdateTemplateKHR, NULL }, \
+    { "vkext", "vkDestroyDescriptorUpdateTemplateKHR", t_vkDestroyDescriptorUpdateTemplateKHR, NULL }, \
+    { "vkext", "vkUpdateDescriptorSetWithTemplateKHR", t_vkUpdateDescriptorSetWithTemplateKHR, NULL }, \
+    { "vkext", "vkCmdSetViewportWScalingNV", t_vkCmdSetViewportWScalingNV, NULL }, \
+    { "vkext", "vkReleaseDisplayEXT", t_vkReleaseDisplayEXT, NULL }, \
+    { "vkext", "vkDisplayPowerControlEXT", t_vkDisplayPowerControlEXT, NULL }, \
+    { "vkext", "vkRegisterDeviceEventEXT", t_vkRegisterDeviceEventEXT, NULL }, \
+    { "vkext", "vkRegisterDisplayEventEXT", t_vkRegisterDisplayEventEXT, NULL }, \
+    { "vkext", "vkCmdSetDiscardRectangleEXT", t_vkCmdSetDiscardRectangleEXT, NULL }, \
+    { "vkext", "vkCmdSetDiscardRectangleEnableEXT", t_vkCmdSetDiscardRectangleEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetDiscardRectangleModeEXT", t_vkCmdSetDiscardRectangleModeEXT, NULL }, \
+    { "vkext", "vkCreateRenderPass2KHR", t_vkCreateRenderPass2KHR, NULL }, \
+    { "vkext", "vkCmdBeginRenderPass2KHR", t_vkCmdBeginRenderPass2KHR, NULL }, \
+    { "vkext", "vkCmdNextSubpass2KHR", t_vkCmdNextSubpass2KHR, NULL }, \
+    { "vkext", "vkCmdEndRenderPass2KHR", t_vkCmdEndRenderPass2KHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceExternalFencePropertiesKHR", t_vkGetPhysicalDeviceExternalFencePropertiesKHR, NULL }, \
+    { "vkext", "vkImportFenceWin32HandleKHR", t_vkImportFenceWin32HandleKHR, NULL }, \
+    { "vkext", "vkImportFenceFdKHR", t_vkImportFenceFdKHR, NULL }, \
+    { "vkext", "vkGetFenceFdKHR", t_vkGetFenceFdKHR, NULL }, \
+    { "vkext", "vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR", t_vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR", t_vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR, NULL }, \
+    { "vkext", "vkAcquireProfilingLockKHR", t_vkAcquireProfilingLockKHR, NULL }, \
+    { "vkext", "vkReleaseProfilingLockKHR", t_vkReleaseProfilingLockKHR, NULL }, \
     { "vulkan-1", "vkGetPhysicalDeviceSurfaceCapabilities2KHR", h_vkGetPhysicalDeviceSurfaceCapabilities2KHR, NULL }, \
     { "vulkan-1", "vkGetPhysicalDeviceSurfaceFormats2KHR", h_vkGetPhysicalDeviceSurfaceFormats2KHR, NULL }, \
     { "vulkan-1", "vkGetPhysicalDeviceDisplayProperties2KHR", t_vkGetPhysicalDeviceDisplayProperties2KHR, NULL }, \
     { "vulkan-1", "vkGetPhysicalDeviceDisplayPlaneProperties2KHR", t_vkGetPhysicalDeviceDisplayPlaneProperties2KHR, NULL }, \
     { "vulkan-1", "vkGetDisplayModeProperties2KHR", t_vkGetDisplayModeProperties2KHR, NULL }, \
     { "vulkan-1", "vkGetDisplayPlaneCapabilities2KHR", t_vkGetDisplayPlaneCapabilities2KHR, NULL }, \
-    { "vulkan-1", "vkSetDebugUtilsObjectNameEXT", t_vkSetDebugUtilsObjectNameEXT, NULL }, \
-    { "vulkan-1", "vkSetDebugUtilsObjectTagEXT", t_vkSetDebugUtilsObjectTagEXT, NULL }, \
-    { "vulkan-1", "vkQueueBeginDebugUtilsLabelEXT", t_vkQueueBeginDebugUtilsLabelEXT, NULL }, \
-    { "vulkan-1", "vkQueueEndDebugUtilsLabelEXT", t_vkQueueEndDebugUtilsLabelEXT, NULL }, \
-    { "vulkan-1", "vkQueueInsertDebugUtilsLabelEXT", t_vkQueueInsertDebugUtilsLabelEXT, NULL }, \
-    { "vulkan-1", "vkCmdBeginDebugUtilsLabelEXT", t_vkCmdBeginDebugUtilsLabelEXT, NULL }, \
-    { "vulkan-1", "vkCmdEndDebugUtilsLabelEXT", t_vkCmdEndDebugUtilsLabelEXT, NULL }, \
-    { "vulkan-1", "vkCmdInsertDebugUtilsLabelEXT", t_vkCmdInsertDebugUtilsLabelEXT, NULL }, \
-    { "vulkan-1", "vkCreateDebugUtilsMessengerEXT", h_vkCreateDebugUtilsMessengerEXT, NULL }, \
-    { "vulkan-1", "vkDestroyDebugUtilsMessengerEXT", h_vkDestroyDebugUtilsMessengerEXT, NULL }, \
-    { "vulkan-1", "vkSubmitDebugUtilsMessageEXT", t_vkSubmitDebugUtilsMessageEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetSampleLocationsEXT", t_vkCmdSetSampleLocationsEXT, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceMultisamplePropertiesEXT", t_vkGetPhysicalDeviceMultisamplePropertiesEXT, NULL }, \
-    { "vulkan-1", "vkGetImageMemoryRequirements2KHR", t_vkGetImageMemoryRequirements2KHR, NULL }, \
-    { "vulkan-1", "vkGetBufferMemoryRequirements2KHR", t_vkGetBufferMemoryRequirements2KHR, NULL }, \
-    { "vulkan-1", "vkGetImageSparseMemoryRequirements2KHR", t_vkGetImageSparseMemoryRequirements2KHR, NULL }, \
-    { "vulkan-1", "vkCreateAccelerationStructureKHR", t_vkCreateAccelerationStructureKHR, NULL }, \
-    { "vulkan-1", "vkDestroyAccelerationStructureKHR", t_vkDestroyAccelerationStructureKHR, NULL }, \
-    { "vulkan-1", "vkCmdBuildAccelerationStructuresKHR", t_vkCmdBuildAccelerationStructuresKHR, NULL }, \
-    { "vulkan-1", "vkCmdBuildAccelerationStructuresIndirectKHR", t_vkCmdBuildAccelerationStructuresIndirectKHR, NULL }, \
-    { "vulkan-1", "vkBuildAccelerationStructuresKHR", t_vkBuildAccelerationStructuresKHR, NULL }, \
-    { "vulkan-1", "vkCopyAccelerationStructureKHR", t_vkCopyAccelerationStructureKHR, NULL }, \
-    { "vulkan-1", "vkCopyAccelerationStructureToMemoryKHR", t_vkCopyAccelerationStructureToMemoryKHR, NULL }, \
-    { "vulkan-1", "vkCopyMemoryToAccelerationStructureKHR", t_vkCopyMemoryToAccelerationStructureKHR, NULL }, \
-    { "vulkan-1", "vkWriteAccelerationStructuresPropertiesKHR", t_vkWriteAccelerationStructuresPropertiesKHR, NULL }, \
-    { "vulkan-1", "vkCmdCopyAccelerationStructureKHR", t_vkCmdCopyAccelerationStructureKHR, NULL }, \
-    { "vulkan-1", "vkCmdCopyAccelerationStructureToMemoryKHR", t_vkCmdCopyAccelerationStructureToMemoryKHR, NULL }, \
-    { "vulkan-1", "vkCmdCopyMemoryToAccelerationStructureKHR", t_vkCmdCopyMemoryToAccelerationStructureKHR, NULL }, \
-    { "vulkan-1", "vkGetAccelerationStructureDeviceAddressKHR", t_vkGetAccelerationStructureDeviceAddressKHR, NULL }, \
-    { "vulkan-1", "vkCmdWriteAccelerationStructuresPropertiesKHR", t_vkCmdWriteAccelerationStructuresPropertiesKHR, NULL }, \
-    { "vulkan-1", "vkGetDeviceAccelerationStructureCompatibilityKHR", t_vkGetDeviceAccelerationStructureCompatibilityKHR, NULL }, \
-    { "vulkan-1", "vkGetAccelerationStructureBuildSizesKHR", t_vkGetAccelerationStructureBuildSizesKHR, NULL }, \
-    { "vulkan-1", "vkCmdTraceRaysKHR", t_vkCmdTraceRaysKHR, NULL }, \
-    { "vulkan-1", "vkCreateRayTracingPipelinesKHR", t_vkCreateRayTracingPipelinesKHR, NULL }, \
-    { "vulkan-1", "vkGetRayTracingShaderGroupHandlesKHR", t_vkGetRayTracingShaderGroupHandlesKHR, NULL }, \
-    { "vulkan-1", "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR", t_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR, NULL }, \
-    { "vulkan-1", "vkCmdTraceRaysIndirectKHR", t_vkCmdTraceRaysIndirectKHR, NULL }, \
-    { "vulkan-1", "vkGetRayTracingShaderGroupStackSizeKHR", t_vkGetRayTracingShaderGroupStackSizeKHR, NULL }, \
-    { "vulkan-1", "vkCmdSetRayTracingPipelineStackSizeKHR", t_vkCmdSetRayTracingPipelineStackSizeKHR, NULL }, \
-    { "vulkan-1", "vkCreateSamplerYcbcrConversionKHR", t_vkCreateSamplerYcbcrConversionKHR, NULL }, \
-    { "vulkan-1", "vkDestroySamplerYcbcrConversionKHR", t_vkDestroySamplerYcbcrConversionKHR, NULL }, \
-    { "vulkan-1", "vkBindBufferMemory2KHR", t_vkBindBufferMemory2KHR, NULL }, \
-    { "vulkan-1", "vkBindImageMemory2KHR", h_vkBindImageMemory2KHR, NULL }, \
-    { "vulkan-1", "vkGetImageDrmFormatModifierPropertiesEXT", t_vkGetImageDrmFormatModifierPropertiesEXT, NULL }, \
-    { "vulkan-1", "vkCreateValidationCacheEXT", t_vkCreateValidationCacheEXT, NULL }, \
-    { "vulkan-1", "vkDestroyValidationCacheEXT", t_vkDestroyValidationCacheEXT, NULL }, \
-    { "vulkan-1", "vkMergeValidationCachesEXT", t_vkMergeValidationCachesEXT, NULL }, \
-    { "vulkan-1", "vkGetValidationCacheDataEXT", t_vkGetValidationCacheDataEXT, NULL }, \
-    { "vulkan-1", "vkCmdBindShadingRateImageNV", t_vkCmdBindShadingRateImageNV, NULL }, \
-    { "vulkan-1", "vkCmdSetViewportShadingRatePaletteNV", t_vkCmdSetViewportShadingRatePaletteNV, NULL }, \
-    { "vulkan-1", "vkCmdSetCoarseSampleOrderNV", t_vkCmdSetCoarseSampleOrderNV, NULL }, \
-    { "vulkan-1", "vkCreateAccelerationStructureNV", t_vkCreateAccelerationStructureNV, NULL }, \
-    { "vulkan-1", "vkDestroyAccelerationStructureNV", t_vkDestroyAccelerationStructureNV, NULL }, \
-    { "vulkan-1", "vkGetAccelerationStructureMemoryRequirementsNV", t_vkGetAccelerationStructureMemoryRequirementsNV, NULL }, \
-    { "vulkan-1", "vkBindAccelerationStructureMemoryNV", t_vkBindAccelerationStructureMemoryNV, NULL }, \
-    { "vulkan-1", "vkCmdBuildAccelerationStructureNV", t_vkCmdBuildAccelerationStructureNV, NULL }, \
-    { "vulkan-1", "vkCmdCopyAccelerationStructureNV", t_vkCmdCopyAccelerationStructureNV, NULL }, \
-    { "vulkan-1", "vkCmdTraceRaysNV", t_vkCmdTraceRaysNV, NULL }, \
-    { "vulkan-1", "vkCreateRayTracingPipelinesNV", t_vkCreateRayTracingPipelinesNV, NULL }, \
-    { "vulkan-1", "vkGetRayTracingShaderGroupHandlesNV", t_vkGetRayTracingShaderGroupHandlesNV, NULL }, \
-    { "vulkan-1", "vkGetAccelerationStructureHandleNV", t_vkGetAccelerationStructureHandleNV, NULL }, \
-    { "vulkan-1", "vkCmdWriteAccelerationStructuresPropertiesNV", t_vkCmdWriteAccelerationStructuresPropertiesNV, NULL }, \
-    { "vulkan-1", "vkCompileDeferredNV", t_vkCompileDeferredNV, NULL }, \
-    { "vulkan-1", "vkGetDescriptorSetLayoutSupportKHR", t_vkGetDescriptorSetLayoutSupportKHR, NULL }, \
-    { "vulkan-1", "vkCmdDrawIndirectCountKHR", t_vkCmdDrawIndirectCountKHR, NULL }, \
-    { "vulkan-1", "vkCmdDrawIndexedIndirectCountKHR", t_vkCmdDrawIndexedIndirectCountKHR, NULL }, \
-    { "vulkan-1", "vkGetMemoryHostPointerPropertiesEXT", t_vkGetMemoryHostPointerPropertiesEXT, NULL }, \
-    { "vulkan-1", "vkCmdWriteBufferMarkerAMD", t_vkCmdWriteBufferMarkerAMD, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT", t_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT, NULL }, \
-    { "vulkan-1", "vkGetCalibratedTimestampsEXT", t_vkGetCalibratedTimestampsEXT, NULL }, \
-    { "vulkan-1", "vkCmdDrawMeshTasksNV", t_vkCmdDrawMeshTasksNV, NULL }, \
-    { "vulkan-1", "vkCmdDrawMeshTasksIndirectNV", t_vkCmdDrawMeshTasksIndirectNV, NULL }, \
-    { "vulkan-1", "vkCmdDrawMeshTasksIndirectCountNV", t_vkCmdDrawMeshTasksIndirectCountNV, NULL }, \
-    { "vulkan-1", "vkCmdSetExclusiveScissorEnableNV", t_vkCmdSetExclusiveScissorEnableNV, NULL }, \
-    { "vulkan-1", "vkCmdSetExclusiveScissorNV", t_vkCmdSetExclusiveScissorNV, NULL }, \
-    { "vulkan-1", "vkCmdSetCheckpointNV", t_vkCmdSetCheckpointNV, NULL }, \
-    { "vulkan-1", "vkGetQueueCheckpointDataNV", t_vkGetQueueCheckpointDataNV, NULL }, \
-    { "vulkan-1", "vkGetSemaphoreCounterValueKHR", t_vkGetSemaphoreCounterValueKHR, NULL }, \
-    { "vulkan-1", "vkWaitSemaphoresKHR", t_vkWaitSemaphoresKHR, NULL }, \
-    { "vulkan-1", "vkSignalSemaphoreKHR", t_vkSignalSemaphoreKHR, NULL }, \
-    { "vulkan-1", "vkInitializePerformanceApiINTEL", t_vkInitializePerformanceApiINTEL, NULL }, \
-    { "vulkan-1", "vkUninitializePerformanceApiINTEL", t_vkUninitializePerformanceApiINTEL, NULL }, \
-    { "vulkan-1", "vkCmdSetPerformanceMarkerINTEL", t_vkCmdSetPerformanceMarkerINTEL, NULL }, \
-    { "vulkan-1", "vkCmdSetPerformanceStreamMarkerINTEL", t_vkCmdSetPerformanceStreamMarkerINTEL, NULL }, \
-    { "vulkan-1", "vkCmdSetPerformanceOverrideINTEL", t_vkCmdSetPerformanceOverrideINTEL, NULL }, \
-    { "vulkan-1", "vkAcquirePerformanceConfigurationINTEL", t_vkAcquirePerformanceConfigurationINTEL, NULL }, \
-    { "vulkan-1", "vkReleasePerformanceConfigurationINTEL", t_vkReleasePerformanceConfigurationINTEL, NULL }, \
-    { "vulkan-1", "vkQueueSetPerformanceConfigurationINTEL", t_vkQueueSetPerformanceConfigurationINTEL, NULL }, \
-    { "vulkan-1", "vkGetPerformanceParameterINTEL", t_vkGetPerformanceParameterINTEL, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceFragmentShadingRatesKHR", t_vkGetPhysicalDeviceFragmentShadingRatesKHR, NULL }, \
-    { "vulkan-1", "vkCmdSetFragmentShadingRateKHR", t_vkCmdSetFragmentShadingRateKHR, NULL }, \
-    { "vulkan-1", "vkGetBufferDeviceAddressEXT", t_vkGetBufferDeviceAddressEXT, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceToolPropertiesEXT", t_vkGetPhysicalDeviceToolPropertiesEXT, NULL }, \
-    { "vulkan-1", "vkWaitForPresentKHR", h_vkWaitForPresentKHR, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV", t_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV", t_vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV, NULL }, \
-    { "vulkan-1", "vkGetBufferDeviceAddressKHR", t_vkGetBufferDeviceAddressKHR, NULL }, \
-    { "vulkan-1", "vkGetBufferOpaqueCaptureAddressKHR", t_vkGetBufferOpaqueCaptureAddressKHR, NULL }, \
-    { "vulkan-1", "vkGetDeviceMemoryOpaqueCaptureAddressKHR", t_vkGetDeviceMemoryOpaqueCaptureAddressKHR, NULL }, \
-    { "vulkan-1", "vkCmdSetLineStippleEXT", t_vkCmdSetLineStippleEXT, NULL }, \
-    { "vulkan-1", "vkResetQueryPoolEXT", t_vkResetQueryPoolEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetCullModeEXT", t_vkCmdSetCullModeEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetFrontFaceEXT", t_vkCmdSetFrontFaceEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetPrimitiveTopologyEXT", t_vkCmdSetPrimitiveTopologyEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetViewportWithCountEXT", t_vkCmdSetViewportWithCountEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetScissorWithCountEXT", t_vkCmdSetScissorWithCountEXT, NULL }, \
-    { "vulkan-1", "vkCmdBindVertexBuffers2EXT", t_vkCmdBindVertexBuffers2EXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDepthTestEnableEXT", t_vkCmdSetDepthTestEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDepthWriteEnableEXT", t_vkCmdSetDepthWriteEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDepthCompareOpEXT", t_vkCmdSetDepthCompareOpEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDepthBoundsTestEnableEXT", t_vkCmdSetDepthBoundsTestEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetStencilTestEnableEXT", t_vkCmdSetStencilTestEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetStencilOpEXT", t_vkCmdSetStencilOpEXT, NULL }, \
-    { "vulkan-1", "vkCreateDeferredOperationKHR", t_vkCreateDeferredOperationKHR, NULL }, \
-    { "vulkan-1", "vkDestroyDeferredOperationKHR", t_vkDestroyDeferredOperationKHR, NULL }, \
-    { "vulkan-1", "vkGetDeferredOperationMaxConcurrencyKHR", t_vkGetDeferredOperationMaxConcurrencyKHR, NULL }, \
-    { "vulkan-1", "vkGetDeferredOperationResultKHR", t_vkGetDeferredOperationResultKHR, NULL }, \
-    { "vulkan-1", "vkDeferredOperationJoinKHR", t_vkDeferredOperationJoinKHR, NULL }, \
-    { "vulkan-1", "vkGetPipelineExecutablePropertiesKHR", t_vkGetPipelineExecutablePropertiesKHR, NULL }, \
-    { "vulkan-1", "vkGetPipelineExecutableStatisticsKHR", t_vkGetPipelineExecutableStatisticsKHR, NULL }, \
-    { "vulkan-1", "vkGetPipelineExecutableInternalRepresentationsKHR", t_vkGetPipelineExecutableInternalRepresentationsKHR, NULL }, \
-    { "vulkan-1", "vkCopyMemoryToImageEXT", t_vkCopyMemoryToImageEXT, NULL }, \
-    { "vulkan-1", "vkCopyImageToMemoryEXT", t_vkCopyImageToMemoryEXT, NULL }, \
-    { "vulkan-1", "vkCopyImageToImageEXT", t_vkCopyImageToImageEXT, NULL }, \
-    { "vulkan-1", "vkTransitionImageLayoutEXT", t_vkTransitionImageLayoutEXT, NULL }, \
-    { "vulkan-1", "vkGetImageSubresourceLayout2EXT", t_vkGetImageSubresourceLayout2EXT, NULL }, \
-    { "vulkan-1", "vkMapMemory2KHR", t_vkMapMemory2KHR, NULL }, \
-    { "vulkan-1", "vkUnmapMemory2KHR", t_vkUnmapMemory2KHR, NULL }, \
-    { "vulkan-1", "vkGetGeneratedCommandsMemoryRequirementsNV", t_vkGetGeneratedCommandsMemoryRequirementsNV, NULL }, \
-    { "vulkan-1", "vkCmdPreprocessGeneratedCommandsNV", t_vkCmdPreprocessGeneratedCommandsNV, NULL }, \
-    { "vulkan-1", "vkCmdExecuteGeneratedCommandsNV", t_vkCmdExecuteGeneratedCommandsNV, NULL }, \
-    { "vulkan-1", "vkCmdBindPipelineShaderGroupNV", t_vkCmdBindPipelineShaderGroupNV, NULL }, \
-    { "vulkan-1", "vkCreateIndirectCommandsLayoutNV", t_vkCreateIndirectCommandsLayoutNV, NULL }, \
-    { "vulkan-1", "vkDestroyIndirectCommandsLayoutNV", t_vkDestroyIndirectCommandsLayoutNV, NULL }, \
-    { "vulkan-1", "vkCmdSetDepthBias2EXT", t_vkCmdSetDepthBias2EXT, NULL }, \
-    { "vulkan-1", "vkAcquireDrmDisplayEXT", t_vkAcquireDrmDisplayEXT, NULL }, \
-    { "vulkan-1", "vkGetDrmDisplayEXT", t_vkGetDrmDisplayEXT, NULL }, \
-    { "vulkan-1", "vkCreatePrivateDataSlotEXT", t_vkCreatePrivateDataSlotEXT, NULL }, \
-    { "vulkan-1", "vkDestroyPrivateDataSlotEXT", t_vkDestroyPrivateDataSlotEXT, NULL }, \
-    { "vulkan-1", "vkSetPrivateDataEXT", t_vkSetPrivateDataEXT, NULL }, \
-    { "vulkan-1", "vkGetPrivateDataEXT", t_vkGetPrivateDataEXT, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR", t_vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR, NULL }, \
-    { "vulkan-1", "vkGetEncodedVideoSessionParametersKHR", t_vkGetEncodedVideoSessionParametersKHR, NULL }, \
-    { "vulkan-1", "vkCmdEncodeVideoKHR", t_vkCmdEncodeVideoKHR, NULL }, \
-    { "vulkan-1", "vkCmdSetEvent2KHR", t_vkCmdSetEvent2KHR, NULL }, \
-    { "vulkan-1", "vkCmdResetEvent2KHR", t_vkCmdResetEvent2KHR, NULL }, \
-    { "vulkan-1", "vkCmdWaitEvents2KHR", t_vkCmdWaitEvents2KHR, NULL }, \
-    { "vulkan-1", "vkCmdPipelineBarrier2KHR", t_vkCmdPipelineBarrier2KHR, NULL }, \
-    { "vulkan-1", "vkCmdWriteTimestamp2KHR", t_vkCmdWriteTimestamp2KHR, NULL }, \
-    { "vulkan-1", "vkQueueSubmit2KHR", h_vkQueueSubmit2KHR, NULL }, \
-    { "vulkan-1", "vkCmdWriteBufferMarker2AMD", t_vkCmdWriteBufferMarker2AMD, NULL }, \
-    { "vulkan-1", "vkGetQueueCheckpointData2NV", t_vkGetQueueCheckpointData2NV, NULL }, \
-    { "vulkan-1", "vkGetDescriptorSetLayoutSizeEXT", t_vkGetDescriptorSetLayoutSizeEXT, NULL }, \
-    { "vulkan-1", "vkGetDescriptorSetLayoutBindingOffsetEXT", t_vkGetDescriptorSetLayoutBindingOffsetEXT, NULL }, \
-    { "vulkan-1", "vkGetDescriptorEXT", t_vkGetDescriptorEXT, NULL }, \
-    { "vulkan-1", "vkCmdBindDescriptorBuffersEXT", t_vkCmdBindDescriptorBuffersEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDescriptorBufferOffsetsEXT", t_vkCmdSetDescriptorBufferOffsetsEXT, NULL }, \
-    { "vulkan-1", "vkCmdBindDescriptorBufferEmbeddedSamplersEXT", t_vkCmdBindDescriptorBufferEmbeddedSamplersEXT, NULL }, \
-    { "vulkan-1", "vkGetBufferOpaqueCaptureDescriptorDataEXT", t_vkGetBufferOpaqueCaptureDescriptorDataEXT, NULL }, \
-    { "vulkan-1", "vkGetImageOpaqueCaptureDescriptorDataEXT", t_vkGetImageOpaqueCaptureDescriptorDataEXT, NULL }, \
-    { "vulkan-1", "vkGetImageViewOpaqueCaptureDescriptorDataEXT", t_vkGetImageViewOpaqueCaptureDescriptorDataEXT, NULL }, \
-    { "vulkan-1", "vkGetSamplerOpaqueCaptureDescriptorDataEXT", t_vkGetSamplerOpaqueCaptureDescriptorDataEXT, NULL }, \
-    { "vulkan-1", "vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT", t_vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetFragmentShadingRateEnumNV", t_vkCmdSetFragmentShadingRateEnumNV, NULL }, \
-    { "vulkan-1", "vkCmdDrawMeshTasksEXT", t_vkCmdDrawMeshTasksEXT, NULL }, \
-    { "vulkan-1", "vkCmdDrawMeshTasksIndirectEXT", t_vkCmdDrawMeshTasksIndirectEXT, NULL }, \
-    { "vulkan-1", "vkCmdDrawMeshTasksIndirectCountEXT", t_vkCmdDrawMeshTasksIndirectCountEXT, NULL }, \
-    { "vulkan-1", "vkCmdCopyBuffer2KHR", t_vkCmdCopyBuffer2KHR, NULL }, \
-    { "vulkan-1", "vkCmdCopyImage2KHR", t_vkCmdCopyImage2KHR, NULL }, \
-    { "vulkan-1", "vkCmdCopyBufferToImage2KHR", t_vkCmdCopyBufferToImage2KHR, NULL }, \
-    { "vulkan-1", "vkCmdCopyImageToBuffer2KHR", t_vkCmdCopyImageToBuffer2KHR, NULL }, \
-    { "vulkan-1", "vkCmdBlitImage2KHR", t_vkCmdBlitImage2KHR, NULL }, \
-    { "vulkan-1", "vkCmdResolveImage2KHR", t_vkCmdResolveImage2KHR, NULL }, \
-    { "vulkan-1", "vkGetDeviceFaultInfoEXT", t_vkGetDeviceFaultInfoEXT, NULL }, \
-    { "vulkan-1", "vkAcquireWinrtDisplayNV", t_vkAcquireWinrtDisplayNV, NULL }, \
-    { "vulkan-1", "vkGetWinrtDisplayNV", t_vkGetWinrtDisplayNV, NULL }, \
-    { "vulkan-1", "vkCmdSetVertexInputEXT", t_vkCmdSetVertexInputEXT, NULL }, \
-    { "vulkan-1", "vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI", t_vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI, NULL }, \
-    { "vulkan-1", "vkCmdSubpassShadingHUAWEI", t_vkCmdSubpassShadingHUAWEI, NULL }, \
-    { "vulkan-1", "vkCmdBindInvocationMaskHUAWEI", t_vkCmdBindInvocationMaskHUAWEI, NULL }, \
-    { "vulkan-1", "vkGetMemoryRemoteAddressNV", t_vkGetMemoryRemoteAddressNV, NULL }, \
-    { "vulkan-1", "vkGetPipelinePropertiesEXT", t_vkGetPipelinePropertiesEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetPatchControlPointsEXT", t_vkCmdSetPatchControlPointsEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetRasterizerDiscardEnableEXT", t_vkCmdSetRasterizerDiscardEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDepthBiasEnableEXT", t_vkCmdSetDepthBiasEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetLogicOpEXT", t_vkCmdSetLogicOpEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetPrimitiveRestartEnableEXT", t_vkCmdSetPrimitiveRestartEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetColorWriteEnableEXT", t_vkCmdSetColorWriteEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdTraceRaysIndirect2KHR", t_vkCmdTraceRaysIndirect2KHR, NULL }, \
-    { "vulkan-1", "vkCmdDrawMultiEXT", t_vkCmdDrawMultiEXT, NULL }, \
-    { "vulkan-1", "vkCmdDrawMultiIndexedEXT", t_vkCmdDrawMultiIndexedEXT, NULL }, \
-    { "vulkan-1", "vkCreateMicromapEXT", t_vkCreateMicromapEXT, NULL }, \
-    { "vulkan-1", "vkDestroyMicromapEXT", t_vkDestroyMicromapEXT, NULL }, \
-    { "vulkan-1", "vkCmdBuildMicromapsEXT", t_vkCmdBuildMicromapsEXT, NULL }, \
-    { "vulkan-1", "vkBuildMicromapsEXT", t_vkBuildMicromapsEXT, NULL }, \
-    { "vulkan-1", "vkCopyMicromapEXT", t_vkCopyMicromapEXT, NULL }, \
-    { "vulkan-1", "vkCopyMicromapToMemoryEXT", t_vkCopyMicromapToMemoryEXT, NULL }, \
-    { "vulkan-1", "vkCopyMemoryToMicromapEXT", t_vkCopyMemoryToMicromapEXT, NULL }, \
-    { "vulkan-1", "vkWriteMicromapsPropertiesEXT", t_vkWriteMicromapsPropertiesEXT, NULL }, \
-    { "vulkan-1", "vkCmdCopyMicromapEXT", t_vkCmdCopyMicromapEXT, NULL }, \
-    { "vulkan-1", "vkCmdCopyMicromapToMemoryEXT", t_vkCmdCopyMicromapToMemoryEXT, NULL }, \
-    { "vulkan-1", "vkCmdCopyMemoryToMicromapEXT", t_vkCmdCopyMemoryToMicromapEXT, NULL }, \
-    { "vulkan-1", "vkCmdWriteMicromapsPropertiesEXT", t_vkCmdWriteMicromapsPropertiesEXT, NULL }, \
-    { "vulkan-1", "vkGetDeviceMicromapCompatibilityEXT", t_vkGetDeviceMicromapCompatibilityEXT, NULL }, \
-    { "vulkan-1", "vkGetMicromapBuildSizesEXT", t_vkGetMicromapBuildSizesEXT, NULL }, \
-    { "vulkan-1", "vkCmdDrawClusterHUAWEI", t_vkCmdDrawClusterHUAWEI, NULL }, \
-    { "vulkan-1", "vkCmdDrawClusterIndirectHUAWEI", t_vkCmdDrawClusterIndirectHUAWEI, NULL }, \
-    { "vulkan-1", "vkSetDeviceMemoryPriorityEXT", t_vkSetDeviceMemoryPriorityEXT, NULL }, \
-    { "vulkan-1", "vkGetDeviceBufferMemoryRequirementsKHR", t_vkGetDeviceBufferMemoryRequirementsKHR, NULL }, \
-    { "vulkan-1", "vkGetDeviceImageMemoryRequirementsKHR", t_vkGetDeviceImageMemoryRequirementsKHR, NULL }, \
-    { "vulkan-1", "vkGetDeviceImageSparseMemoryRequirementsKHR", t_vkGetDeviceImageSparseMemoryRequirementsKHR, NULL }, \
-    { "vulkan-1", "vkGetDescriptorSetLayoutHostMappingInfoVALVE", t_vkGetDescriptorSetLayoutHostMappingInfoVALVE, NULL }, \
-    { "vulkan-1", "vkGetDescriptorSetHostMappingVALVE", t_vkGetDescriptorSetHostMappingVALVE, NULL }, \
-    { "vulkan-1", "vkCmdCopyMemoryIndirectNV", t_vkCmdCopyMemoryIndirectNV, NULL }, \
-    { "vulkan-1", "vkCmdCopyMemoryToImageIndirectNV", t_vkCmdCopyMemoryToImageIndirectNV, NULL }, \
-    { "vulkan-1", "vkCmdDecompressMemoryNV", t_vkCmdDecompressMemoryNV, NULL }, \
-    { "vulkan-1", "vkCmdDecompressMemoryIndirectCountNV", t_vkCmdDecompressMemoryIndirectCountNV, NULL }, \
-    { "vulkan-1", "vkGetPipelineIndirectMemoryRequirementsNV", t_vkGetPipelineIndirectMemoryRequirementsNV, NULL }, \
-    { "vulkan-1", "vkCmdUpdatePipelineIndirectBufferNV", t_vkCmdUpdatePipelineIndirectBufferNV, NULL }, \
-    { "vulkan-1", "vkGetPipelineIndirectDeviceAddressNV", t_vkGetPipelineIndirectDeviceAddressNV, NULL }, \
-    { "vulkan-1", "vkCmdSetTessellationDomainOriginEXT", t_vkCmdSetTessellationDomainOriginEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDepthClampEnableEXT", t_vkCmdSetDepthClampEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetPolygonModeEXT", t_vkCmdSetPolygonModeEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetRasterizationSamplesEXT", t_vkCmdSetRasterizationSamplesEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetSampleMaskEXT", t_vkCmdSetSampleMaskEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetAlphaToCoverageEnableEXT", t_vkCmdSetAlphaToCoverageEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetAlphaToOneEnableEXT", t_vkCmdSetAlphaToOneEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetLogicOpEnableEXT", t_vkCmdSetLogicOpEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetColorBlendEnableEXT", t_vkCmdSetColorBlendEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetColorBlendEquationEXT", t_vkCmdSetColorBlendEquationEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetColorWriteMaskEXT", t_vkCmdSetColorWriteMaskEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetRasterizationStreamEXT", t_vkCmdSetRasterizationStreamEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetConservativeRasterizationModeEXT", t_vkCmdSetConservativeRasterizationModeEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetExtraPrimitiveOverestimationSizeEXT", t_vkCmdSetExtraPrimitiveOverestimationSizeEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDepthClipEnableEXT", t_vkCmdSetDepthClipEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetSampleLocationsEnableEXT", t_vkCmdSetSampleLocationsEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetColorBlendAdvancedEXT", t_vkCmdSetColorBlendAdvancedEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetProvokingVertexModeEXT", t_vkCmdSetProvokingVertexModeEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetLineRasterizationModeEXT", t_vkCmdSetLineRasterizationModeEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetLineStippleEnableEXT", t_vkCmdSetLineStippleEnableEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetDepthClipNegativeOneToOneEXT", t_vkCmdSetDepthClipNegativeOneToOneEXT, NULL }, \
-    { "vulkan-1", "vkCmdSetViewportWScalingEnableNV", t_vkCmdSetViewportWScalingEnableNV, NULL }, \
-    { "vulkan-1", "vkCmdSetViewportSwizzleNV", t_vkCmdSetViewportSwizzleNV, NULL }, \
-    { "vulkan-1", "vkCmdSetCoverageToColorEnableNV", t_vkCmdSetCoverageToColorEnableNV, NULL }, \
-    { "vulkan-1", "vkCmdSetCoverageToColorLocationNV", t_vkCmdSetCoverageToColorLocationNV, NULL }, \
-    { "vulkan-1", "vkCmdSetCoverageModulationModeNV", t_vkCmdSetCoverageModulationModeNV, NULL }, \
-    { "vulkan-1", "vkCmdSetCoverageModulationTableEnableNV", t_vkCmdSetCoverageModulationTableEnableNV, NULL }, \
-    { "vulkan-1", "vkCmdSetCoverageModulationTableNV", t_vkCmdSetCoverageModulationTableNV, NULL }, \
-    { "vulkan-1", "vkCmdSetShadingRateImageEnableNV", t_vkCmdSetShadingRateImageEnableNV, NULL }, \
-    { "vulkan-1", "vkCmdSetRepresentativeFragmentTestEnableNV", t_vkCmdSetRepresentativeFragmentTestEnableNV, NULL }, \
-    { "vulkan-1", "vkCmdSetCoverageReductionModeNV", t_vkCmdSetCoverageReductionModeNV, NULL }, \
-    { "vulkan-1", "vkGetShaderModuleIdentifierEXT", t_vkGetShaderModuleIdentifierEXT, NULL }, \
-    { "vulkan-1", "vkGetShaderModuleCreateInfoIdentifierEXT", t_vkGetShaderModuleCreateInfoIdentifierEXT, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceOpticalFlowImageFormatsNV", t_vkGetPhysicalDeviceOpticalFlowImageFormatsNV, NULL }, \
-    { "vulkan-1", "vkCreateOpticalFlowSessionNV", t_vkCreateOpticalFlowSessionNV, NULL }, \
-    { "vulkan-1", "vkDestroyOpticalFlowSessionNV", t_vkDestroyOpticalFlowSessionNV, NULL }, \
-    { "vulkan-1", "vkBindOpticalFlowSessionImageNV", t_vkBindOpticalFlowSessionImageNV, NULL }, \
-    { "vulkan-1", "vkCmdOpticalFlowExecuteNV", t_vkCmdOpticalFlowExecuteNV, NULL }, \
-    { "vulkan-1", "vkCmdBindIndexBuffer2KHR", t_vkCmdBindIndexBuffer2KHR, NULL }, \
-    { "vulkan-1", "vkGetRenderingAreaGranularityKHR", t_vkGetRenderingAreaGranularityKHR, NULL }, \
-    { "vulkan-1", "vkGetDeviceImageSubresourceLayoutKHR", t_vkGetDeviceImageSubresourceLayoutKHR, NULL }, \
-    { "vulkan-1", "vkGetImageSubresourceLayout2KHR", t_vkGetImageSubresourceLayout2KHR, NULL }, \
-    { "vulkan-1", "vkCreateShadersEXT", t_vkCreateShadersEXT, NULL }, \
-    { "vulkan-1", "vkDestroyShaderEXT", t_vkDestroyShaderEXT, NULL }, \
-    { "vulkan-1", "vkGetShaderBinaryDataEXT", t_vkGetShaderBinaryDataEXT, NULL }, \
-    { "vulkan-1", "vkCmdBindShadersEXT", t_vkCmdBindShadersEXT, NULL }, \
-    { "vulkan-1", "vkGetFramebufferTilePropertiesQCOM", t_vkGetFramebufferTilePropertiesQCOM, NULL }, \
-    { "vulkan-1", "vkGetDynamicRenderingTilePropertiesQCOM", t_vkGetDynamicRenderingTilePropertiesQCOM, NULL }, \
-    { "vulkan-1", "vkQueueNotifyOutOfBandNV", t_vkQueueNotifyOutOfBandNV, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR", t_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR, NULL }, \
-    { "vulkan-1", "vkCmdSetAttachmentFeedbackLoopEnableEXT", t_vkCmdSetAttachmentFeedbackLoopEnableEXT, NULL }, \
-    { "vulkan-1", "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR", t_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR, NULL }, \
-    { "vulkan-1", "vkGetCalibratedTimestampsKHR", t_vkGetCalibratedTimestampsKHR, NULL }, \
-    { "vulkan-1", "vkCmdBindDescriptorSets2KHR", t_vkCmdBindDescriptorSets2KHR, NULL }, \
-    { "vulkan-1", "vkCmdPushConstants2KHR", t_vkCmdPushConstants2KHR, NULL }, \
-    { "vulkan-1", "vkCmdPushDescriptorSet2KHR", t_vkCmdPushDescriptorSet2KHR, NULL }, \
-    { "vulkan-1", "vkCmdPushDescriptorSetWithTemplate2KHR", t_vkCmdPushDescriptorSetWithTemplate2KHR, NULL }, \
-    { "vulkan-1", "vkCmdSetDescriptorBufferOffsets2EXT", t_vkCmdSetDescriptorBufferOffsets2EXT, NULL }, \
-    { "vulkan-1", "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT", t_vkCmdBindDescriptorBufferEmbeddedSamplers2EXT, NULL }, \
-    { "vulkan-1", "vkMapMemory2", t_vkMapMemory2, NULL }, \
+    { "vkext", "vkSetDebugUtilsObjectNameEXT", t_vkSetDebugUtilsObjectNameEXT, NULL }, \
+    { "vkext", "vkSetDebugUtilsObjectTagEXT", t_vkSetDebugUtilsObjectTagEXT, NULL }, \
+    { "vkext", "vkQueueBeginDebugUtilsLabelEXT", t_vkQueueBeginDebugUtilsLabelEXT, NULL }, \
+    { "vkext", "vkQueueEndDebugUtilsLabelEXT", t_vkQueueEndDebugUtilsLabelEXT, NULL }, \
+    { "vkext", "vkQueueInsertDebugUtilsLabelEXT", t_vkQueueInsertDebugUtilsLabelEXT, NULL }, \
+    { "vkext", "vkCmdBeginDebugUtilsLabelEXT", t_vkCmdBeginDebugUtilsLabelEXT, NULL }, \
+    { "vkext", "vkCmdEndDebugUtilsLabelEXT", t_vkCmdEndDebugUtilsLabelEXT, NULL }, \
+    { "vkext", "vkCmdInsertDebugUtilsLabelEXT", t_vkCmdInsertDebugUtilsLabelEXT, NULL }, \
+    { "vkext", "vkCreateDebugUtilsMessengerEXT", h_vkCreateDebugUtilsMessengerEXT, NULL }, \
+    { "vkext", "vkDestroyDebugUtilsMessengerEXT", h_vkDestroyDebugUtilsMessengerEXT, NULL }, \
+    { "vkext", "vkSubmitDebugUtilsMessageEXT", t_vkSubmitDebugUtilsMessageEXT, NULL }, \
+    { "vkext", "vkCmdSetSampleLocationsEXT", t_vkCmdSetSampleLocationsEXT, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceMultisamplePropertiesEXT", t_vkGetPhysicalDeviceMultisamplePropertiesEXT, NULL }, \
+    { "vkext", "vkGetImageMemoryRequirements2KHR", t_vkGetImageMemoryRequirements2KHR, NULL }, \
+    { "vkext", "vkGetBufferMemoryRequirements2KHR", t_vkGetBufferMemoryRequirements2KHR, NULL }, \
+    { "vkext", "vkGetImageSparseMemoryRequirements2KHR", t_vkGetImageSparseMemoryRequirements2KHR, NULL }, \
+    { "vkext", "vkCreateAccelerationStructureKHR", t_vkCreateAccelerationStructureKHR, NULL }, \
+    { "vkext", "vkDestroyAccelerationStructureKHR", t_vkDestroyAccelerationStructureKHR, NULL }, \
+    { "vkext", "vkCmdBuildAccelerationStructuresKHR", t_vkCmdBuildAccelerationStructuresKHR, NULL }, \
+    { "vkext", "vkCmdBuildAccelerationStructuresIndirectKHR", t_vkCmdBuildAccelerationStructuresIndirectKHR, NULL }, \
+    { "vkext", "vkBuildAccelerationStructuresKHR", t_vkBuildAccelerationStructuresKHR, NULL }, \
+    { "vkext", "vkCopyAccelerationStructureKHR", t_vkCopyAccelerationStructureKHR, NULL }, \
+    { "vkext", "vkCopyAccelerationStructureToMemoryKHR", t_vkCopyAccelerationStructureToMemoryKHR, NULL }, \
+    { "vkext", "vkCopyMemoryToAccelerationStructureKHR", t_vkCopyMemoryToAccelerationStructureKHR, NULL }, \
+    { "vkext", "vkWriteAccelerationStructuresPropertiesKHR", t_vkWriteAccelerationStructuresPropertiesKHR, NULL }, \
+    { "vkext", "vkCmdCopyAccelerationStructureKHR", t_vkCmdCopyAccelerationStructureKHR, NULL }, \
+    { "vkext", "vkCmdCopyAccelerationStructureToMemoryKHR", t_vkCmdCopyAccelerationStructureToMemoryKHR, NULL }, \
+    { "vkext", "vkCmdCopyMemoryToAccelerationStructureKHR", t_vkCmdCopyMemoryToAccelerationStructureKHR, NULL }, \
+    { "vkext", "vkGetAccelerationStructureDeviceAddressKHR", t_vkGetAccelerationStructureDeviceAddressKHR, NULL }, \
+    { "vkext", "vkCmdWriteAccelerationStructuresPropertiesKHR", t_vkCmdWriteAccelerationStructuresPropertiesKHR, NULL }, \
+    { "vkext", "vkGetDeviceAccelerationStructureCompatibilityKHR", t_vkGetDeviceAccelerationStructureCompatibilityKHR, NULL }, \
+    { "vkext", "vkGetAccelerationStructureBuildSizesKHR", t_vkGetAccelerationStructureBuildSizesKHR, NULL }, \
+    { "vkext", "vkCmdTraceRaysKHR", t_vkCmdTraceRaysKHR, NULL }, \
+    { "vkext", "vkCreateRayTracingPipelinesKHR", t_vkCreateRayTracingPipelinesKHR, NULL }, \
+    { "vkext", "vkGetRayTracingShaderGroupHandlesKHR", t_vkGetRayTracingShaderGroupHandlesKHR, NULL }, \
+    { "vkext", "vkGetRayTracingCaptureReplayShaderGroupHandlesKHR", t_vkGetRayTracingCaptureReplayShaderGroupHandlesKHR, NULL }, \
+    { "vkext", "vkCmdTraceRaysIndirectKHR", t_vkCmdTraceRaysIndirectKHR, NULL }, \
+    { "vkext", "vkGetRayTracingShaderGroupStackSizeKHR", t_vkGetRayTracingShaderGroupStackSizeKHR, NULL }, \
+    { "vkext", "vkCmdSetRayTracingPipelineStackSizeKHR", t_vkCmdSetRayTracingPipelineStackSizeKHR, NULL }, \
+    { "vkext", "vkCreateSamplerYcbcrConversionKHR", t_vkCreateSamplerYcbcrConversionKHR, NULL }, \
+    { "vkext", "vkDestroySamplerYcbcrConversionKHR", t_vkDestroySamplerYcbcrConversionKHR, NULL }, \
+    { "vkext", "vkBindBufferMemory2KHR", t_vkBindBufferMemory2KHR, NULL }, \
+    { "vkext", "vkBindImageMemory2KHR", h_vkBindImageMemory2KHR, NULL }, \
+    { "vkext", "vkGetImageDrmFormatModifierPropertiesEXT", t_vkGetImageDrmFormatModifierPropertiesEXT, NULL }, \
+    { "vkext", "vkCreateValidationCacheEXT", t_vkCreateValidationCacheEXT, NULL }, \
+    { "vkext", "vkDestroyValidationCacheEXT", t_vkDestroyValidationCacheEXT, NULL }, \
+    { "vkext", "vkMergeValidationCachesEXT", t_vkMergeValidationCachesEXT, NULL }, \
+    { "vkext", "vkGetValidationCacheDataEXT", t_vkGetValidationCacheDataEXT, NULL }, \
+    { "vkext", "vkCmdBindShadingRateImageNV", t_vkCmdBindShadingRateImageNV, NULL }, \
+    { "vkext", "vkCmdSetViewportShadingRatePaletteNV", t_vkCmdSetViewportShadingRatePaletteNV, NULL }, \
+    { "vkext", "vkCmdSetCoarseSampleOrderNV", t_vkCmdSetCoarseSampleOrderNV, NULL }, \
+    { "vkext", "vkCreateAccelerationStructureNV", t_vkCreateAccelerationStructureNV, NULL }, \
+    { "vkext", "vkDestroyAccelerationStructureNV", t_vkDestroyAccelerationStructureNV, NULL }, \
+    { "vkext", "vkGetAccelerationStructureMemoryRequirementsNV", t_vkGetAccelerationStructureMemoryRequirementsNV, NULL }, \
+    { "vkext", "vkBindAccelerationStructureMemoryNV", t_vkBindAccelerationStructureMemoryNV, NULL }, \
+    { "vkext", "vkCmdBuildAccelerationStructureNV", t_vkCmdBuildAccelerationStructureNV, NULL }, \
+    { "vkext", "vkCmdCopyAccelerationStructureNV", t_vkCmdCopyAccelerationStructureNV, NULL }, \
+    { "vkext", "vkCmdTraceRaysNV", t_vkCmdTraceRaysNV, NULL }, \
+    { "vkext", "vkCreateRayTracingPipelinesNV", t_vkCreateRayTracingPipelinesNV, NULL }, \
+    { "vkext", "vkGetRayTracingShaderGroupHandlesNV", t_vkGetRayTracingShaderGroupHandlesNV, NULL }, \
+    { "vkext", "vkGetAccelerationStructureHandleNV", t_vkGetAccelerationStructureHandleNV, NULL }, \
+    { "vkext", "vkCmdWriteAccelerationStructuresPropertiesNV", t_vkCmdWriteAccelerationStructuresPropertiesNV, NULL }, \
+    { "vkext", "vkCompileDeferredNV", t_vkCompileDeferredNV, NULL }, \
+    { "vkext", "vkGetDescriptorSetLayoutSupportKHR", t_vkGetDescriptorSetLayoutSupportKHR, NULL }, \
+    { "vkext", "vkCmdDrawIndirectCountKHR", t_vkCmdDrawIndirectCountKHR, NULL }, \
+    { "vkext", "vkCmdDrawIndexedIndirectCountKHR", t_vkCmdDrawIndexedIndirectCountKHR, NULL }, \
+    { "vkext", "vkGetMemoryHostPointerPropertiesEXT", t_vkGetMemoryHostPointerPropertiesEXT, NULL }, \
+    { "vkext", "vkCmdWriteBufferMarkerAMD", t_vkCmdWriteBufferMarkerAMD, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT", t_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT, NULL }, \
+    { "vkext", "vkGetCalibratedTimestampsEXT", t_vkGetCalibratedTimestampsEXT, NULL }, \
+    { "vkext", "vkCmdDrawMeshTasksNV", t_vkCmdDrawMeshTasksNV, NULL }, \
+    { "vkext", "vkCmdDrawMeshTasksIndirectNV", t_vkCmdDrawMeshTasksIndirectNV, NULL }, \
+    { "vkext", "vkCmdDrawMeshTasksIndirectCountNV", t_vkCmdDrawMeshTasksIndirectCountNV, NULL }, \
+    { "vkext", "vkCmdSetExclusiveScissorEnableNV", t_vkCmdSetExclusiveScissorEnableNV, NULL }, \
+    { "vkext", "vkCmdSetExclusiveScissorNV", t_vkCmdSetExclusiveScissorNV, NULL }, \
+    { "vkext", "vkCmdSetCheckpointNV", t_vkCmdSetCheckpointNV, NULL }, \
+    { "vkext", "vkGetQueueCheckpointDataNV", t_vkGetQueueCheckpointDataNV, NULL }, \
+    { "vkext", "vkGetSemaphoreCounterValueKHR", t_vkGetSemaphoreCounterValueKHR, NULL }, \
+    { "vkext", "vkWaitSemaphoresKHR", t_vkWaitSemaphoresKHR, NULL }, \
+    { "vkext", "vkSignalSemaphoreKHR", t_vkSignalSemaphoreKHR, NULL }, \
+    { "vkext", "vkInitializePerformanceApiINTEL", t_vkInitializePerformanceApiINTEL, NULL }, \
+    { "vkext", "vkUninitializePerformanceApiINTEL", t_vkUninitializePerformanceApiINTEL, NULL }, \
+    { "vkext", "vkCmdSetPerformanceMarkerINTEL", t_vkCmdSetPerformanceMarkerINTEL, NULL }, \
+    { "vkext", "vkCmdSetPerformanceStreamMarkerINTEL", t_vkCmdSetPerformanceStreamMarkerINTEL, NULL }, \
+    { "vkext", "vkCmdSetPerformanceOverrideINTEL", t_vkCmdSetPerformanceOverrideINTEL, NULL }, \
+    { "vkext", "vkAcquirePerformanceConfigurationINTEL", t_vkAcquirePerformanceConfigurationINTEL, NULL }, \
+    { "vkext", "vkReleasePerformanceConfigurationINTEL", t_vkReleasePerformanceConfigurationINTEL, NULL }, \
+    { "vkext", "vkQueueSetPerformanceConfigurationINTEL", t_vkQueueSetPerformanceConfigurationINTEL, NULL }, \
+    { "vkext", "vkGetPerformanceParameterINTEL", t_vkGetPerformanceParameterINTEL, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceFragmentShadingRatesKHR", t_vkGetPhysicalDeviceFragmentShadingRatesKHR, NULL }, \
+    { "vkext", "vkCmdSetFragmentShadingRateKHR", t_vkCmdSetFragmentShadingRateKHR, NULL }, \
+    { "vkext", "vkGetBufferDeviceAddressEXT", t_vkGetBufferDeviceAddressEXT, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceToolPropertiesEXT", t_vkGetPhysicalDeviceToolPropertiesEXT, NULL }, \
+    { "vkext", "vkWaitForPresentKHR", h_vkWaitForPresentKHR, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceCooperativeMatrixPropertiesNV", t_vkGetPhysicalDeviceCooperativeMatrixPropertiesNV, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV", t_vkGetPhysicalDeviceSupportedFramebufferMixedSamplesCombinationsNV, NULL }, \
+    { "vkext", "vkGetBufferDeviceAddressKHR", t_vkGetBufferDeviceAddressKHR, NULL }, \
+    { "vkext", "vkGetBufferOpaqueCaptureAddressKHR", t_vkGetBufferOpaqueCaptureAddressKHR, NULL }, \
+    { "vkext", "vkGetDeviceMemoryOpaqueCaptureAddressKHR", t_vkGetDeviceMemoryOpaqueCaptureAddressKHR, NULL }, \
+    { "vkext", "vkCmdSetLineStippleEXT", t_vkCmdSetLineStippleEXT, NULL }, \
+    { "vkext", "vkResetQueryPoolEXT", t_vkResetQueryPoolEXT, NULL }, \
+    { "vkext", "vkCmdSetCullModeEXT", t_vkCmdSetCullModeEXT, NULL }, \
+    { "vkext", "vkCmdSetFrontFaceEXT", t_vkCmdSetFrontFaceEXT, NULL }, \
+    { "vkext", "vkCmdSetPrimitiveTopologyEXT", t_vkCmdSetPrimitiveTopologyEXT, NULL }, \
+    { "vkext", "vkCmdSetViewportWithCountEXT", t_vkCmdSetViewportWithCountEXT, NULL }, \
+    { "vkext", "vkCmdSetScissorWithCountEXT", t_vkCmdSetScissorWithCountEXT, NULL }, \
+    { "vkext", "vkCmdBindVertexBuffers2EXT", t_vkCmdBindVertexBuffers2EXT, NULL }, \
+    { "vkext", "vkCmdSetDepthTestEnableEXT", t_vkCmdSetDepthTestEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetDepthWriteEnableEXT", t_vkCmdSetDepthWriteEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetDepthCompareOpEXT", t_vkCmdSetDepthCompareOpEXT, NULL }, \
+    { "vkext", "vkCmdSetDepthBoundsTestEnableEXT", t_vkCmdSetDepthBoundsTestEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetStencilTestEnableEXT", t_vkCmdSetStencilTestEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetStencilOpEXT", t_vkCmdSetStencilOpEXT, NULL }, \
+    { "vkext", "vkCreateDeferredOperationKHR", t_vkCreateDeferredOperationKHR, NULL }, \
+    { "vkext", "vkDestroyDeferredOperationKHR", t_vkDestroyDeferredOperationKHR, NULL }, \
+    { "vkext", "vkGetDeferredOperationMaxConcurrencyKHR", t_vkGetDeferredOperationMaxConcurrencyKHR, NULL }, \
+    { "vkext", "vkGetDeferredOperationResultKHR", t_vkGetDeferredOperationResultKHR, NULL }, \
+    { "vkext", "vkDeferredOperationJoinKHR", t_vkDeferredOperationJoinKHR, NULL }, \
+    { "vkext", "vkGetPipelineExecutablePropertiesKHR", t_vkGetPipelineExecutablePropertiesKHR, NULL }, \
+    { "vkext", "vkGetPipelineExecutableStatisticsKHR", t_vkGetPipelineExecutableStatisticsKHR, NULL }, \
+    { "vkext", "vkGetPipelineExecutableInternalRepresentationsKHR", t_vkGetPipelineExecutableInternalRepresentationsKHR, NULL }, \
+    { "vkext", "vkCopyMemoryToImageEXT", t_vkCopyMemoryToImageEXT, NULL }, \
+    { "vkext", "vkCopyImageToMemoryEXT", t_vkCopyImageToMemoryEXT, NULL }, \
+    { "vkext", "vkCopyImageToImageEXT", t_vkCopyImageToImageEXT, NULL }, \
+    { "vkext", "vkTransitionImageLayoutEXT", t_vkTransitionImageLayoutEXT, NULL }, \
+    { "vkext", "vkGetImageSubresourceLayout2EXT", t_vkGetImageSubresourceLayout2EXT, NULL }, \
+    { "vkext", "vkMapMemory2KHR", h_vkMapMemory2KHR, NULL }, \
+    { "vkext", "vkUnmapMemory2KHR", t_vkUnmapMemory2KHR, NULL }, \
+    { "vkext", "vkGetGeneratedCommandsMemoryRequirementsNV", t_vkGetGeneratedCommandsMemoryRequirementsNV, NULL }, \
+    { "vkext", "vkCmdPreprocessGeneratedCommandsNV", t_vkCmdPreprocessGeneratedCommandsNV, NULL }, \
+    { "vkext", "vkCmdExecuteGeneratedCommandsNV", t_vkCmdExecuteGeneratedCommandsNV, NULL }, \
+    { "vkext", "vkCmdBindPipelineShaderGroupNV", t_vkCmdBindPipelineShaderGroupNV, NULL }, \
+    { "vkext", "vkCreateIndirectCommandsLayoutNV", t_vkCreateIndirectCommandsLayoutNV, NULL }, \
+    { "vkext", "vkDestroyIndirectCommandsLayoutNV", t_vkDestroyIndirectCommandsLayoutNV, NULL }, \
+    { "vkext", "vkCmdSetDepthBias2EXT", t_vkCmdSetDepthBias2EXT, NULL }, \
+    { "vkext", "vkAcquireDrmDisplayEXT", t_vkAcquireDrmDisplayEXT, NULL }, \
+    { "vkext", "vkGetDrmDisplayEXT", t_vkGetDrmDisplayEXT, NULL }, \
+    { "vkext", "vkCreatePrivateDataSlotEXT", t_vkCreatePrivateDataSlotEXT, NULL }, \
+    { "vkext", "vkDestroyPrivateDataSlotEXT", t_vkDestroyPrivateDataSlotEXT, NULL }, \
+    { "vkext", "vkSetPrivateDataEXT", t_vkSetPrivateDataEXT, NULL }, \
+    { "vkext", "vkGetPrivateDataEXT", t_vkGetPrivateDataEXT, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR", t_vkGetPhysicalDeviceVideoEncodeQualityLevelPropertiesKHR, NULL }, \
+    { "vkext", "vkGetEncodedVideoSessionParametersKHR", t_vkGetEncodedVideoSessionParametersKHR, NULL }, \
+    { "vkext", "vkCmdEncodeVideoKHR", t_vkCmdEncodeVideoKHR, NULL }, \
+    { "vkext", "vkCmdSetEvent2KHR", t_vkCmdSetEvent2KHR, NULL }, \
+    { "vkext", "vkCmdResetEvent2KHR", t_vkCmdResetEvent2KHR, NULL }, \
+    { "vkext", "vkCmdWaitEvents2KHR", t_vkCmdWaitEvents2KHR, NULL }, \
+    { "vkext", "vkCmdPipelineBarrier2KHR", t_vkCmdPipelineBarrier2KHR, NULL }, \
+    { "vkext", "vkCmdWriteTimestamp2KHR", t_vkCmdWriteTimestamp2KHR, NULL }, \
+    { "vkext", "vkQueueSubmit2KHR", h_vkQueueSubmit2KHR, NULL }, \
+    { "vkext", "vkCmdWriteBufferMarker2AMD", t_vkCmdWriteBufferMarker2AMD, NULL }, \
+    { "vkext", "vkGetQueueCheckpointData2NV", t_vkGetQueueCheckpointData2NV, NULL }, \
+    { "vkext", "vkGetDescriptorSetLayoutSizeEXT", t_vkGetDescriptorSetLayoutSizeEXT, NULL }, \
+    { "vkext", "vkGetDescriptorSetLayoutBindingOffsetEXT", t_vkGetDescriptorSetLayoutBindingOffsetEXT, NULL }, \
+    { "vkext", "vkGetDescriptorEXT", t_vkGetDescriptorEXT, NULL }, \
+    { "vkext", "vkCmdBindDescriptorBuffersEXT", t_vkCmdBindDescriptorBuffersEXT, NULL }, \
+    { "vkext", "vkCmdSetDescriptorBufferOffsetsEXT", t_vkCmdSetDescriptorBufferOffsetsEXT, NULL }, \
+    { "vkext", "vkCmdBindDescriptorBufferEmbeddedSamplersEXT", t_vkCmdBindDescriptorBufferEmbeddedSamplersEXT, NULL }, \
+    { "vkext", "vkGetBufferOpaqueCaptureDescriptorDataEXT", t_vkGetBufferOpaqueCaptureDescriptorDataEXT, NULL }, \
+    { "vkext", "vkGetImageOpaqueCaptureDescriptorDataEXT", t_vkGetImageOpaqueCaptureDescriptorDataEXT, NULL }, \
+    { "vkext", "vkGetImageViewOpaqueCaptureDescriptorDataEXT", t_vkGetImageViewOpaqueCaptureDescriptorDataEXT, NULL }, \
+    { "vkext", "vkGetSamplerOpaqueCaptureDescriptorDataEXT", t_vkGetSamplerOpaqueCaptureDescriptorDataEXT, NULL }, \
+    { "vkext", "vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT", t_vkGetAccelerationStructureOpaqueCaptureDescriptorDataEXT, NULL }, \
+    { "vkext", "vkCmdSetFragmentShadingRateEnumNV", t_vkCmdSetFragmentShadingRateEnumNV, NULL }, \
+    { "vkext", "vkCmdDrawMeshTasksEXT", t_vkCmdDrawMeshTasksEXT, NULL }, \
+    { "vkext", "vkCmdDrawMeshTasksIndirectEXT", t_vkCmdDrawMeshTasksIndirectEXT, NULL }, \
+    { "vkext", "vkCmdDrawMeshTasksIndirectCountEXT", t_vkCmdDrawMeshTasksIndirectCountEXT, NULL }, \
+    { "vkext", "vkCmdCopyBuffer2KHR", t_vkCmdCopyBuffer2KHR, NULL }, \
+    { "vkext", "vkCmdCopyImage2KHR", t_vkCmdCopyImage2KHR, NULL }, \
+    { "vkext", "vkCmdCopyBufferToImage2KHR", t_vkCmdCopyBufferToImage2KHR, NULL }, \
+    { "vkext", "vkCmdCopyImageToBuffer2KHR", t_vkCmdCopyImageToBuffer2KHR, NULL }, \
+    { "vkext", "vkCmdBlitImage2KHR", t_vkCmdBlitImage2KHR, NULL }, \
+    { "vkext", "vkCmdResolveImage2KHR", t_vkCmdResolveImage2KHR, NULL }, \
+    { "vkext", "vkGetDeviceFaultInfoEXT", t_vkGetDeviceFaultInfoEXT, NULL }, \
+    { "vkext", "vkAcquireWinrtDisplayNV", t_vkAcquireWinrtDisplayNV, NULL }, \
+    { "vkext", "vkGetWinrtDisplayNV", t_vkGetWinrtDisplayNV, NULL }, \
+    { "vkext", "vkCmdSetVertexInputEXT", t_vkCmdSetVertexInputEXT, NULL }, \
+    { "vkext", "vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI", t_vkGetDeviceSubpassShadingMaxWorkgroupSizeHUAWEI, NULL }, \
+    { "vkext", "vkCmdSubpassShadingHUAWEI", t_vkCmdSubpassShadingHUAWEI, NULL }, \
+    { "vkext", "vkCmdBindInvocationMaskHUAWEI", t_vkCmdBindInvocationMaskHUAWEI, NULL }, \
+    { "vkext", "vkGetMemoryRemoteAddressNV", t_vkGetMemoryRemoteAddressNV, NULL }, \
+    { "vkext", "vkGetPipelinePropertiesEXT", t_vkGetPipelinePropertiesEXT, NULL }, \
+    { "vkext", "vkCmdSetPatchControlPointsEXT", t_vkCmdSetPatchControlPointsEXT, NULL }, \
+    { "vkext", "vkCmdSetRasterizerDiscardEnableEXT", t_vkCmdSetRasterizerDiscardEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetDepthBiasEnableEXT", t_vkCmdSetDepthBiasEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetLogicOpEXT", t_vkCmdSetLogicOpEXT, NULL }, \
+    { "vkext", "vkCmdSetPrimitiveRestartEnableEXT", t_vkCmdSetPrimitiveRestartEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetColorWriteEnableEXT", t_vkCmdSetColorWriteEnableEXT, NULL }, \
+    { "vkext", "vkCmdTraceRaysIndirect2KHR", t_vkCmdTraceRaysIndirect2KHR, NULL }, \
+    { "vkext", "vkCmdDrawMultiEXT", t_vkCmdDrawMultiEXT, NULL }, \
+    { "vkext", "vkCmdDrawMultiIndexedEXT", t_vkCmdDrawMultiIndexedEXT, NULL }, \
+    { "vkext", "vkCreateMicromapEXT", t_vkCreateMicromapEXT, NULL }, \
+    { "vkext", "vkDestroyMicromapEXT", t_vkDestroyMicromapEXT, NULL }, \
+    { "vkext", "vkCmdBuildMicromapsEXT", t_vkCmdBuildMicromapsEXT, NULL }, \
+    { "vkext", "vkBuildMicromapsEXT", t_vkBuildMicromapsEXT, NULL }, \
+    { "vkext", "vkCopyMicromapEXT", t_vkCopyMicromapEXT, NULL }, \
+    { "vkext", "vkCopyMicromapToMemoryEXT", t_vkCopyMicromapToMemoryEXT, NULL }, \
+    { "vkext", "vkCopyMemoryToMicromapEXT", t_vkCopyMemoryToMicromapEXT, NULL }, \
+    { "vkext", "vkWriteMicromapsPropertiesEXT", t_vkWriteMicromapsPropertiesEXT, NULL }, \
+    { "vkext", "vkCmdCopyMicromapEXT", t_vkCmdCopyMicromapEXT, NULL }, \
+    { "vkext", "vkCmdCopyMicromapToMemoryEXT", t_vkCmdCopyMicromapToMemoryEXT, NULL }, \
+    { "vkext", "vkCmdCopyMemoryToMicromapEXT", t_vkCmdCopyMemoryToMicromapEXT, NULL }, \
+    { "vkext", "vkCmdWriteMicromapsPropertiesEXT", t_vkCmdWriteMicromapsPropertiesEXT, NULL }, \
+    { "vkext", "vkGetDeviceMicromapCompatibilityEXT", t_vkGetDeviceMicromapCompatibilityEXT, NULL }, \
+    { "vkext", "vkGetMicromapBuildSizesEXT", t_vkGetMicromapBuildSizesEXT, NULL }, \
+    { "vkext", "vkCmdDrawClusterHUAWEI", t_vkCmdDrawClusterHUAWEI, NULL }, \
+    { "vkext", "vkCmdDrawClusterIndirectHUAWEI", t_vkCmdDrawClusterIndirectHUAWEI, NULL }, \
+    { "vkext", "vkSetDeviceMemoryPriorityEXT", t_vkSetDeviceMemoryPriorityEXT, NULL }, \
+    { "vkext", "vkGetDeviceBufferMemoryRequirementsKHR", t_vkGetDeviceBufferMemoryRequirementsKHR, NULL }, \
+    { "vkext", "vkGetDeviceImageMemoryRequirementsKHR", t_vkGetDeviceImageMemoryRequirementsKHR, NULL }, \
+    { "vkext", "vkGetDeviceImageSparseMemoryRequirementsKHR", t_vkGetDeviceImageSparseMemoryRequirementsKHR, NULL }, \
+    { "vkext", "vkGetDescriptorSetLayoutHostMappingInfoVALVE", t_vkGetDescriptorSetLayoutHostMappingInfoVALVE, NULL }, \
+    { "vkext", "vkGetDescriptorSetHostMappingVALVE", t_vkGetDescriptorSetHostMappingVALVE, NULL }, \
+    { "vkext", "vkCmdCopyMemoryIndirectNV", t_vkCmdCopyMemoryIndirectNV, NULL }, \
+    { "vkext", "vkCmdCopyMemoryToImageIndirectNV", t_vkCmdCopyMemoryToImageIndirectNV, NULL }, \
+    { "vkext", "vkCmdDecompressMemoryNV", t_vkCmdDecompressMemoryNV, NULL }, \
+    { "vkext", "vkCmdDecompressMemoryIndirectCountNV", t_vkCmdDecompressMemoryIndirectCountNV, NULL }, \
+    { "vkext", "vkGetPipelineIndirectMemoryRequirementsNV", t_vkGetPipelineIndirectMemoryRequirementsNV, NULL }, \
+    { "vkext", "vkCmdUpdatePipelineIndirectBufferNV", t_vkCmdUpdatePipelineIndirectBufferNV, NULL }, \
+    { "vkext", "vkGetPipelineIndirectDeviceAddressNV", t_vkGetPipelineIndirectDeviceAddressNV, NULL }, \
+    { "vkext", "vkCmdSetTessellationDomainOriginEXT", t_vkCmdSetTessellationDomainOriginEXT, NULL }, \
+    { "vkext", "vkCmdSetDepthClampEnableEXT", t_vkCmdSetDepthClampEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetPolygonModeEXT", t_vkCmdSetPolygonModeEXT, NULL }, \
+    { "vkext", "vkCmdSetRasterizationSamplesEXT", t_vkCmdSetRasterizationSamplesEXT, NULL }, \
+    { "vkext", "vkCmdSetSampleMaskEXT", t_vkCmdSetSampleMaskEXT, NULL }, \
+    { "vkext", "vkCmdSetAlphaToCoverageEnableEXT", t_vkCmdSetAlphaToCoverageEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetAlphaToOneEnableEXT", t_vkCmdSetAlphaToOneEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetLogicOpEnableEXT", t_vkCmdSetLogicOpEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetColorBlendEnableEXT", t_vkCmdSetColorBlendEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetColorBlendEquationEXT", t_vkCmdSetColorBlendEquationEXT, NULL }, \
+    { "vkext", "vkCmdSetColorWriteMaskEXT", t_vkCmdSetColorWriteMaskEXT, NULL }, \
+    { "vkext", "vkCmdSetRasterizationStreamEXT", t_vkCmdSetRasterizationStreamEXT, NULL }, \
+    { "vkext", "vkCmdSetConservativeRasterizationModeEXT", t_vkCmdSetConservativeRasterizationModeEXT, NULL }, \
+    { "vkext", "vkCmdSetExtraPrimitiveOverestimationSizeEXT", t_vkCmdSetExtraPrimitiveOverestimationSizeEXT, NULL }, \
+    { "vkext", "vkCmdSetDepthClipEnableEXT", t_vkCmdSetDepthClipEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetSampleLocationsEnableEXT", t_vkCmdSetSampleLocationsEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetColorBlendAdvancedEXT", t_vkCmdSetColorBlendAdvancedEXT, NULL }, \
+    { "vkext", "vkCmdSetProvokingVertexModeEXT", t_vkCmdSetProvokingVertexModeEXT, NULL }, \
+    { "vkext", "vkCmdSetLineRasterizationModeEXT", t_vkCmdSetLineRasterizationModeEXT, NULL }, \
+    { "vkext", "vkCmdSetLineStippleEnableEXT", t_vkCmdSetLineStippleEnableEXT, NULL }, \
+    { "vkext", "vkCmdSetDepthClipNegativeOneToOneEXT", t_vkCmdSetDepthClipNegativeOneToOneEXT, NULL }, \
+    { "vkext", "vkCmdSetViewportWScalingEnableNV", t_vkCmdSetViewportWScalingEnableNV, NULL }, \
+    { "vkext", "vkCmdSetViewportSwizzleNV", t_vkCmdSetViewportSwizzleNV, NULL }, \
+    { "vkext", "vkCmdSetCoverageToColorEnableNV", t_vkCmdSetCoverageToColorEnableNV, NULL }, \
+    { "vkext", "vkCmdSetCoverageToColorLocationNV", t_vkCmdSetCoverageToColorLocationNV, NULL }, \
+    { "vkext", "vkCmdSetCoverageModulationModeNV", t_vkCmdSetCoverageModulationModeNV, NULL }, \
+    { "vkext", "vkCmdSetCoverageModulationTableEnableNV", t_vkCmdSetCoverageModulationTableEnableNV, NULL }, \
+    { "vkext", "vkCmdSetCoverageModulationTableNV", t_vkCmdSetCoverageModulationTableNV, NULL }, \
+    { "vkext", "vkCmdSetShadingRateImageEnableNV", t_vkCmdSetShadingRateImageEnableNV, NULL }, \
+    { "vkext", "vkCmdSetRepresentativeFragmentTestEnableNV", t_vkCmdSetRepresentativeFragmentTestEnableNV, NULL }, \
+    { "vkext", "vkCmdSetCoverageReductionModeNV", t_vkCmdSetCoverageReductionModeNV, NULL }, \
+    { "vkext", "vkGetShaderModuleIdentifierEXT", t_vkGetShaderModuleIdentifierEXT, NULL }, \
+    { "vkext", "vkGetShaderModuleCreateInfoIdentifierEXT", t_vkGetShaderModuleCreateInfoIdentifierEXT, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceOpticalFlowImageFormatsNV", t_vkGetPhysicalDeviceOpticalFlowImageFormatsNV, NULL }, \
+    { "vkext", "vkCreateOpticalFlowSessionNV", t_vkCreateOpticalFlowSessionNV, NULL }, \
+    { "vkext", "vkDestroyOpticalFlowSessionNV", t_vkDestroyOpticalFlowSessionNV, NULL }, \
+    { "vkext", "vkBindOpticalFlowSessionImageNV", t_vkBindOpticalFlowSessionImageNV, NULL }, \
+    { "vkext", "vkCmdOpticalFlowExecuteNV", t_vkCmdOpticalFlowExecuteNV, NULL }, \
+    { "vkext", "vkCmdBindIndexBuffer2KHR", t_vkCmdBindIndexBuffer2KHR, NULL }, \
+    { "vkext", "vkGetRenderingAreaGranularityKHR", t_vkGetRenderingAreaGranularityKHR, NULL }, \
+    { "vkext", "vkGetDeviceImageSubresourceLayoutKHR", t_vkGetDeviceImageSubresourceLayoutKHR, NULL }, \
+    { "vkext", "vkGetImageSubresourceLayout2KHR", t_vkGetImageSubresourceLayout2KHR, NULL }, \
+    { "vkext", "vkCreateShadersEXT", t_vkCreateShadersEXT, NULL }, \
+    { "vkext", "vkDestroyShaderEXT", t_vkDestroyShaderEXT, NULL }, \
+    { "vkext", "vkGetShaderBinaryDataEXT", t_vkGetShaderBinaryDataEXT, NULL }, \
+    { "vkext", "vkCmdBindShadersEXT", t_vkCmdBindShadersEXT, NULL }, \
+    { "vkext", "vkGetFramebufferTilePropertiesQCOM", t_vkGetFramebufferTilePropertiesQCOM, NULL }, \
+    { "vkext", "vkGetDynamicRenderingTilePropertiesQCOM", t_vkGetDynamicRenderingTilePropertiesQCOM, NULL }, \
+    { "vkext", "vkQueueNotifyOutOfBandNV", t_vkQueueNotifyOutOfBandNV, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR", t_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR, NULL }, \
+    { "vkext", "vkCmdSetAttachmentFeedbackLoopEnableEXT", t_vkCmdSetAttachmentFeedbackLoopEnableEXT, NULL }, \
+    { "vkext", "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR", t_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR, NULL }, \
+    { "vkext", "vkGetCalibratedTimestampsKHR", t_vkGetCalibratedTimestampsKHR, NULL }, \
+    { "vkext", "vkCmdBindDescriptorSets2KHR", t_vkCmdBindDescriptorSets2KHR, NULL }, \
+    { "vkext", "vkCmdPushConstants2KHR", t_vkCmdPushConstants2KHR, NULL }, \
+    { "vkext", "vkCmdPushDescriptorSet2KHR", t_vkCmdPushDescriptorSet2KHR, NULL }, \
+    { "vkext", "vkCmdPushDescriptorSetWithTemplate2KHR", t_vkCmdPushDescriptorSetWithTemplate2KHR, NULL }, \
+    { "vkext", "vkCmdSetDescriptorBufferOffsets2EXT", t_vkCmdSetDescriptorBufferOffsets2EXT, NULL }, \
+    { "vkext", "vkCmdBindDescriptorBufferEmbeddedSamplers2EXT", t_vkCmdBindDescriptorBufferEmbeddedSamplers2EXT, NULL }, \
+    { "vulkan-1", "vkMapMemory2", h_vkMapMemory2, NULL }, \
     { "vulkan-1", "vkUnmapMemory2", t_vkUnmapMemory2, NULL }, \
     { "vulkan-1", "vkCmdBindIndexBuffer2", t_vkCmdBindIndexBuffer2, NULL }, \
     { "vulkan-1", "vkGetRenderingAreaGranularity", t_vkGetRenderingAreaGranularity, NULL }, \

@@ -13,6 +13,7 @@
 #include "nt_ext.h"
 #include "toi_uu.h"
 #include <dlfcn.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 #include "nt_vk_gen.h"
@@ -54,7 +55,7 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; // canh các danh sách
 static u32 cmd_hash[4096]; // số lệnh + 1
 
 typedef struct Instance { struct Instance *next; u64 h; bool surface; } Instance;
-typedef struct Device { struct Device *next; u64 h, phys; bool swapchain; int families; u32 family[16]; } Device;
+typedef struct Device { struct Device *next; u64 h, phys; bool swapchain; u8 low; u32 low_align; int families; u32 family[16]; } Device;
 typedef struct Queue { struct Queue *next; u64 h; Device *dev; u32 family; pthread_mutex_t m; } Queue;
 static Instance *instances; static Device *devices; static Queue *_Atomic queues;
 static int device_count;
@@ -125,6 +126,8 @@ static const void *chain_copy(Arena *a, const void *p, u32 drop, u32 drop2) {
 }
 
 // ==== phần mở rộng ====
+bool vk32_hidden(const char *ext); u32 vk32_report(Cpu *c, u64 fn, const u64 *a, bool utils); // nt_wow_vk.c
+static u64 vk_api(const char *n) { u64 at = api_address("vulkan-1", n); return at ? at : api_address("vkext", n); } // "vkext": hàm mở rộng, vulkan-1.dll không xuất
 void gui_native_release(void) __attribute__((weak)); // trả mặt vẽ lại cho phần giao diện
 #ifdef __ANDROID__
 #define HOST_SURFACE_EXT "VK_KHR_android_surface"
@@ -174,7 +177,7 @@ static u32 ext_list(u64 phys, const char *layer, u32 *count, void *out) {
     if (!q) { free(p); return (u32)VK_ERROR_OUT_OF_HOST_MEMORY; }
     bool driver_has[LEN(wsi_device)] = { false };
     for (size_t j = 0; phys && j < owned; j++) driver_has[j] = in_list(q, n, own[j].extensionName);
-    for (u32 i = 0; i < n; i++) if (ext_known(q[i].extensionName, phys != 0) && !in_list(own, owned, q[i].extensionName)) q[k++] = q[i];
+    for (u32 i = 0; i < n; i++) if (ext_known(q[i].extensionName, phys != 0) && !(wow_on && vk32_hidden(q[i].extensionName)) && !in_list(own, owned, q[i].extensionName)) q[k++] = q[i];
     for (size_t j = 0; j < owned; j++) if (!phys || j < OPTIONAL || !host_window() || driver_has[j]) q[k++] = own[j];
     u32 r = list_out(q, sizeof(*q), k, count, out);
     free(q);
@@ -200,7 +203,7 @@ static u32 guest_report(Callback *b, u64 *a, int n) {
     Cpu *g = &self->cpu;
     set_mxcsr(g, g->mxcsr);
     a[n - 1] = b->user;
-    u32 v = (u32)guest_call(g, b->fn, n, a);
+    u32 v = wow_on ? vk32_report(g, b->fn, a, n == 4) : (u32)guest_call(g, b->fn, n, a);
     fp_enter();
     return v;
 }
@@ -250,7 +253,7 @@ static bool ext_pick(const char *const *want, u32 n, u64 phys, const char **out,
 VK(vkCreateInstance) {
     if (!host_ok()) return (u32)VK_ERROR_INCOMPATIBLE_DRIVER;
     VkInstanceCreateInfo i = *P(VkInstanceCreateInfo, 0);
-    const char **names = calloc(i.enabledExtensionCount + 4, sizeof(char *)); u32 n = 0, have = 0;
+    const char **names = calloc(i.enabledExtensionCount + 5, sizeof(char *)); u32 n = 0, have = 0;
     Arena a; a.used = 0;
     if (!names) return (u32)VK_ERROR_OUT_OF_HOST_MEMORY;
     if (!ext_pick(i.ppEnabledExtensionNames, i.enabledExtensionCount, 0, names, &n)) { free(names); return (u32)VK_ERROR_EXTENSION_NOT_PRESENT; }
@@ -261,6 +264,7 @@ VK(vkCreateInstance) {
     // driver vẫn cần biết có surface, để device bật được swapchain và hiểu layout PRESENT_SRC
     static const char *const extra[] = { "VK_KHR_surface", "VK_KHR_get_surface_capabilities2", HOST_SURFACE_EXT };
     for (size_t k = 0; own->surface && k < LEN(extra); k++) if (in_list(h, have, extra[k]) && (k < 2 || host_window())) names[n++] = extra[k];
+    if (wow_on && in_list(h, have, "VK_KHR_get_physical_device_properties2")) { bool on = false; for (u32 k = 0; k < n; k++) on |= !strcmp(names[k], "VK_KHR_get_physical_device_properties2"); if (!on) names[n++] = "VK_KHR_get_physical_device_properties2"; } // low_way() cần hỏi, kể cả khi chương trình chỉ dùng Vulkan 1.0
     free(h);
     i.ppEnabledExtensionNames = names; i.enabledExtensionCount = n;
     i.enabledLayerCount = 0; i.ppEnabledLayerNames = NULL;
@@ -295,9 +299,31 @@ VK(vkDestroyInstance) {
     pthread_mutex_unlock(&lock);
     return 0;
 }
+// ==== bộ nhớ ánh xạ cho chương trình 32 bit ====
+// Chương trình chỉ thấy địa chỉ dưới 2 GB, còn driver ánh xạ ở đâu tùy nó. Hai cách: bảo driver ánh xạ đúng chỗ đã giữ (VK_EXT_map_memory_placed),
+// hoặc tự cấp vùng nhớ thấp rồi cho driver dùng (VK_EXT_external_memory_host).
+enum { LOW_NONE, LOW_PLACED, LOW_IMPORT, MAP_PLACED_FEATURES = 1000272000, MAP_PLACED_PROPS = 1000272001, MAP_PLACED_INFO = 1000272002, HOST_POINTER = 0x80 }; // vk.xml đang dùng chưa có VK_EXT_map_memory_placed
+typedef struct { u32 type; void *next; u32 placed, range, unmap; } PlacedFeatures;
+typedef struct { u32 type; void *next; u64 align; } PlacedProps;
+typedef struct { u32 type; const void *next; void *at; } PlacedInfo;
+typedef struct LowMem { struct LowMem *next; u64 dev, mem, size; void *at; } LowMem; static LowMem *low_mems;
+static u8 low_way(u64 phys, const char **names, u32 *n, u32 *align) {
+    u32 have = 0; VkExtensionProperties *h = host_exts(phys, &have); u8 way = LOW_NONE; if (!h) return way;
+    if (in_list(h, have, "VK_EXT_map_memory_placed") && in_list(h, have, "VK_KHR_map_memory2")) {
+        PlacedFeatures f = { MAP_PLACED_FEATURES, NULL, 0, 0, 0 }; VkPhysicalDeviceFeatures2 q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f }; H(vkGetPhysicalDeviceFeatures2)(phys, &q); PlacedProps p = { MAP_PLACED_PROPS, NULL, 0 }; VkPhysicalDeviceProperties2 r = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p }; H(vkGetPhysicalDeviceProperties2)(phys, &r); if (f.placed && p.align && p.align <= 65536) way = LOW_PLACED; }
+    if (!way && in_list(h, have, "VK_EXT_external_memory_host")) { VkPhysicalDeviceExternalMemoryHostPropertiesEXT p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT }; VkPhysicalDeviceProperties2 r = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p }; H(vkGetPhysicalDeviceProperties2)(phys, &r); if (p.minImportedHostPointerAlignment && p.minImportedHostPointerAlignment <= 65536) { way = LOW_IMPORT; *align = (u32)p.minImportedHostPointerAlignment; } }
+    static const char *const want[][2] = { { NULL, NULL }, { "VK_EXT_map_memory_placed", "VK_KHR_map_memory2" }, { "VK_EXT_external_memory_host", NULL } };
+    for (int k = 0; k < 2 && want[way][k]; k++) { bool on = false; for (u32 j = 0; j < *n; j++) on |= !strcmp(names[j], want[way][k]); if (!on) names[(*n)++] = want[way][k]; }
+    if (!way) fprintf(stderr, "vigil: driver Vulkan không cho đặt bộ nhớ ánh xạ dưới 2 GB; chương trình 32 bit sẽ không ánh xạ được\n");
+    free(h); return way;
+}
+static LowMem *low_find(u64 dev, u64 mem) { pthread_mutex_lock(&lock); LowMem *m = low_mems; while (m && (m->dev != dev || m->mem != mem)) m = m->next; pthread_mutex_unlock(&lock); return m; }
+static void low_keep(u64 dev, u64 mem, u64 size, void *at) { LowMem *m = calloc(1, sizeof *m); if (!m) return; *m = (LowMem){ NULL, dev, mem, size, at }; pthread_mutex_lock(&lock); m->next = low_mems; low_mems = m; pthread_mutex_unlock(&lock); }
+static void low_drop(u64 dev, u64 mem) { void *at = NULL; u64 size = 0; pthread_mutex_lock(&lock); for (LowMem **p = &low_mems; *p; p = &(*p)->next) if ((*p)->dev == dev && (*p)->mem == mem) { LowMem *m = *p; *p = m->next; at = m->at; size = m->size; free(m); break; } pthread_mutex_unlock(&lock); if (at) munmap(at, size); }
+
 VK(vkCreateDevice) {
     VkDeviceCreateInfo i = *P(VkDeviceCreateInfo, 1); u64 phys = arg(c, 0);
-    const char **names = calloc(i.enabledExtensionCount + 8, sizeof(char *)); u32 n = 0, have = 0;
+    const char **names = calloc(i.enabledExtensionCount + 10, sizeof(char *)); u32 n = 0, have = 0;
     Device *d = calloc(1, sizeof(*d));
     if (!names || !d) { free(names); free(d); return (u32)VK_ERROR_OUT_OF_HOST_MEMORY; }
     if (!ext_pick(i.ppEnabledExtensionNames, i.enabledExtensionCount, phys, names, &n)) { free(names); free(d); return (u32)VK_ERROR_EXTENSION_NOT_PRESENT; }
@@ -310,8 +336,10 @@ VK(vkCreateDevice) {
     }
     i.ppEnabledExtensionNames = names; i.enabledExtensionCount = n;
     i.enabledLayerCount = 0; i.ppEnabledLayerNames = NULL;
-    Arena a; a.used = 0;
+    PlacedFeatures pf = { MAP_PLACED_FEATURES, NULL, 1, 0, 0 }; if (wow_on) { d->low = low_way(phys, names, &n, &d->low_align); }
+    i.enabledExtensionCount = n; Arena a; a.used = 0;
     if (!host_window()) i.pNext = chain_copy(&a, i.pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR);
+    if (d->low == LOW_PLACED) { pf.next = (void *)(uintptr_t)i.pNext; i.pNext = &pf; }
     bool unpinned = library_begin();
     i32 r = H(vkCreateDevice)(phys, &i, NULL, P(VkDevice, 3));
     library_end(unpinned);
@@ -345,7 +373,15 @@ VK(vkAllocateMemory) {
     const VkMemoryAllocateInfo *info = P(VkMemoryAllocateInfo, 1);
     VkDeviceMemory *out = P(VkDeviceMemory, 3);
     u64 fp = fp_enter();
-    VkResult result = H(vkAllocateMemory)(device, info, NULL, out);
+    VkResult result = 1; Device *d = wow_on ? device_of(device) : NULL; void *low = NULL; VkMemoryAllocateInfo mine = *info; u64 size = info->allocationSize;
+    if (d && d->low == LOW_IMPORT) {
+        VkPhysicalDeviceMemoryProperties t; H(vkGetPhysicalDeviceMemoryProperties)(d->phys, &t); size = (size + d->low_align - 1) / d->low_align * d->low_align;
+        if (info->memoryTypeIndex < t.memoryTypeCount && t.memoryTypes[info->memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT && (low = wow_mmap(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)) != MAP_FAILED) {
+            VkMemoryHostPointerPropertiesEXT p = { .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT }; VkImportMemoryHostPointerInfoEXT h = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT, .pNext = info->pNext, .handleType = HOST_POINTER, .pHostPointer = low };
+            if (!H(vkGetMemoryHostPointerPropertiesEXT)(device, HOST_POINTER, low, &p) && p.memoryTypeBits >> info->memoryTypeIndex & 1) { mine.pNext = &h; mine.allocationSize = size; result = H(vkAllocateMemory)(device, &mine, NULL, out); }
+            if (result) { munmap(low, size); low = NULL; } } else low = NULL; }
+    if (result) result = H(vkAllocateMemory)(device, info, NULL, out);
+    if (d && !result) low_keep(device, *out, size, low);
     fp_leave(fp);
     if (result == 0) guest_allocated(&guest_memory, device, *out, info->allocationSize);
     return (u32)result;
@@ -356,9 +392,23 @@ VK(vkFreeMemory) {
     guest_released(&guest_memory, device, handle);
     u64 fp = fp_enter();
     H(vkFreeMemory)(device, handle, NULL);
+    if (wow_on) low_drop(device, handle);
     fp_leave(fp);
     return 0;
 }
+static u32 map_memory(u64 dev, u64 mem, u64 off, u64 size, u32 flags, const void *next, void **out) {
+    u64 fp = fp_enter(); i32 r; Device *d = wow_on ? device_of(dev) : NULL; LowMem *m = d ? low_find(dev, mem) : NULL;
+    if (m && d->low == LOW_PLACED) { // ánh xạ cả khối: gỡ ra là driver trả luôn chỗ đã giữ
+        void *at = wow_mmap(m->size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (at == MAP_FAILED) { fp_leave(fp); return (u32)VK_ERROR_OUT_OF_HOST_MEMORY; }
+        PlacedInfo p = { MAP_PLACED_INFO, next, at }; VkMemoryMapInfoKHR i = { .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR, .pNext = &p, .flags = flags | 1, .memory = mem, .size = VK_WHOLE_SIZE }; r = H(vkMapMemory2KHR)(dev, &i, out); if (r) munmap(at, m->size); else *out = (char *)*out + off;
+    } else r = H(vkMapMemory)(dev, mem, off, size, flags, out);
+    fp_leave(fp);
+    if (!r && wow_on && (u64)*out >> 31) { log_api("vkMapMemory: driver ánh xạ ở %p, chương trình 32 bit không với tới", *out); H(vkUnmapMemory)(dev, mem); *out = NULL; return (u32)VK_ERROR_MEMORY_MAP_FAILED; }
+    return (u32)r;
+}
+VK(vkMapMemory) { return map_memory(arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), U32(4), NULL, P(void *, 5)); }
+VK(vkMapMemory2KHR) { const VkMemoryMapInfoKHR *i = P(VkMemoryMapInfoKHR, 1); return map_memory(arg(c, 0), i->memory, i->offset, i->size, i->flags, i->pNext, P(void *, 2)); }
+VK(vkMapMemory2) { return h_vkMapMemory2KHR(c); }
 VK(vkDestroyDevice) {
     u64 h = arg(c, 0);
     if (!h) return 0;
@@ -380,24 +430,24 @@ VK(vkGetInstanceProcAddr) {
     int k = cmd_find(n);
     if (k < 0) { log_api("vkGetInstanceProcAddr(%s): engine không biết hàm này", n); return 0; }
     static const char *const global[] = { "vkGetInstanceProcAddr", "vkCreateInstance", "vkEnumerateInstanceVersion", "vkEnumerateInstanceExtensionProperties", "vkEnumerateInstanceLayerProperties" };
-    for (size_t j = 0; j < LEN(global); j++) if (!strcmp(n, global[j])) return api_address("vulkan-1", n);
+    for (size_t j = 0; j < LEN(global); j++) if (!strcmp(n, global[j])) return vk_api(n);
     if (!inst) return 0;
     if (is_wsi(n)) {
         bool on = false;
         pthread_mutex_lock(&lock);
         for (Instance *i = instances; i; i = i->next) if (i->h == inst) on = i->surface;
         pthread_mutex_unlock(&lock);
-        return on ? api_address("vulkan-1", n) : 0;
+        return on ? vk_api(n) : 0;
     }
-    return host_gipa(inst, n) ? api_address("vulkan-1", n) : 0;
+    return host_gipa(inst, n) ? vk_api(n) : 0;
 }
 VK(vkGetDeviceProcAddr) {
     u64 dev = arg(c, 0); const char *n = P(char, 1);
     if (!dev || !n || !host_ok()) return 0;
     int k = cmd_find(n);
     if (k < 0 || vk_cmd[k].level != 2) return 0;
-    if (is_wsi(n)) { Device *d = device_of(dev); return d && d->swapchain ? api_address("vulkan-1", n) : 0; }
-    return host_gdpa(dev, n) ? api_address("vulkan-1", n) : 0;
+    if (is_wsi(n)) { Device *d = device_of(dev); return d && d->swapchain ? vk_api(n) : 0; }
+    return host_gdpa(dev, n) ? vk_api(n) : 0;
 }
 
 // ==== hàng đợi ====

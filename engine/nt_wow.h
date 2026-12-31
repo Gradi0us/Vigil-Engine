@@ -44,6 +44,11 @@ extern __thread int *wow_errno;
 typedef struct { const char *name; int bytes; bool (*fn)(Cpu *c, u32 *a, u64 *out); } WowSpecial; // bytes < 0: cdecl. fn trả false: đi tiếp đường chung
 extern const WowSpecial wow_specials[];     // nt_wow_api.c
 
+// nt_wow_vk.c: Vulkan 32 bit
+int vk32_find(const char *name);             // số thứ tự + 1, 0 nếu không phải lệnh đổi được
+int vk32_bytes(int k);
+u64 vk32_call(Cpu *c, int k, u32 *a);
+
 // nt_wow_com.c
 void wow_hook_before(Cpu *c, char h, u32 *a);
 u64 wow_hook_after(Cpu *c, char h, u32 *a, u64 r);

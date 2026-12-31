@@ -3096,6 +3096,9 @@ API(gdi32_GdiFlush) { win_flush(true); return 1; }
 
 // ==== vài cửa cho nt_user.c, nt_gui.c ====
 bool gdi_dc_surf(u64 h, Surf **s, Pt *org) { DC *d = dc_get(h); if (!d) return false; dc_begin(d); *s = d->s; *org = (Pt){ sx(d, 0), sy(d, 0) }; return d->s != NULL; }
+bool gdi_dc_pixels(u64 h, int *w, int *hh, const u32 *px) { // cho OpenGL vẽ vào bitmap: cỡ của DC bộ nhớ, và chép ảnh BGRX vào nếu px khác NULL
+    gui_lock(); DC *d = dc_get(h); const bool ok = d && d->mem && dc_begin(d); if (ok) { Surf *s = d->s; if (px && (*w != s->w || *hh != s->h)) px = NULL; *w = s->w; *hh = s->h; for (int y = 0; px && y < s->h; y++) row_store(s, 0, y, s->w, px + (size_t)y * (size_t)s->w); } gui_unlock(); return ok;
+}
 bool gdi_rgn_copy(u64 h, Rgn *o) { Rgn *g = rgn_of(h); if (g) rgn_copy(o, g); return g != NULL; }
 void gdi_rgn_store(u64 h, Rect r) { Rgn *g = rgn_of(h); if (g) rgn_set(g, r); }
 u64 gdi_bitmap_of(Surf *s) { gui_lock(); stock_init(); u64 h = bitmap_obj(s, false); gui_unlock(); return h; }

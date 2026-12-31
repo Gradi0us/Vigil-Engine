@@ -353,7 +353,7 @@ static void *spread(const void *fmt, bool wide, int scan, u32 **src, u64 *out, i
 }
 
 // ======== cửa API ========
-typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan; i8 copy, cs; char hook; i16 slot; u8 group; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
+typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan; i8 copy, cs; char hook; i16 slot; u8 group; u16 vk; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
 static int scan_kind(const Nat *x, const u64 *v) { return !x->scan ? 0 : strstr(x->name, "scanf_s") || (!strncmp(x->name, "__stdio_common", 14) && v[0] & 1) || (!strncmp(x->name, "__conio_common", 14) && v[0] & 1) ? 2 : 1; }
 // Hàm trả về con trỏ tới vùng tĩnh của engine: chép xuống vùng thấp. Số dương: chừng ấy byte. -1: chuỗi, -2: chuỗi rộng, -3: struct lconv
 static const struct { const char *name; i8 copy; } copies[] = { { "localtime", 36 }, { "gmtime", 36 }, { "_localtime32", 36 }, { "_gmtime32", 36 }, { "_localtime64", 36 }, { "_gmtime64", 36 }, { "asctime", -1 }, { "ctime", -1 }, { "_ctime32", -1 }, { "_ctime64", -1 },
@@ -810,6 +810,7 @@ u32 wow_stub_named(const char *dll, const char *name, u64 at64) { // at64: cửa
     x->stdcall_ = x->sig ? x->sig[0] == 's' : strcmp(dll, "crt") != 0;
     x->bytes = x->sig ? (u16)sig_bytes(x->sig) : 0;
     for (const WowSpecial *s = wow_specials; s->name; s++) if (!strcmp(s->name, name)) { x->special = s; if (s->bytes >= 0) { x->stdcall_ = true; x->bytes = (u16)s->bytes; } else x->stdcall_ = false; break; }
+    if (name[0] == 'v' && name[1] == 'k' && (x->vk = (u16)vk32_find(name))) { x->stdcall_ = true; x->bytes = (u16)vk32_bytes(x->vk); }
     u8 *p = (u8 *)(u64)(stubs32 + k * STUB32);
     memcpy(p + 1, &k, 4); p[0] = 0xf4;
     stub_map[h] = k;
@@ -1145,7 +1146,8 @@ void wow_native(Cpu *c, u32 k) {
     if (audit) api_enter(x->name);
     bool outer = fl_detail() && fl_begin(x->group);
     extern bool dxgi_private32(ApiFn, u32 *, u64 *);
-    if (!(x->slot && dxgi_private32(fn,a,&v)) && (!x->special || !x->special->fn(c, a, &v))) {
+    if (x->vk && fn) v = vk32_call(c, x->vk, a);
+    else if (!(x->slot && dxgi_private32(fn,a,&v)) && (!x->special || !x->special->fn(c, a, &v))) {
         if (!fn && audit) api_error(x->dll,x->name,127);
         if (!fn) die("chưa có hàm %s, bị gọi từ %#x (chương trình 32 bit)", x->name, back);
         if (!x->hook) v = thunk(c, x, fn, a, sp);
