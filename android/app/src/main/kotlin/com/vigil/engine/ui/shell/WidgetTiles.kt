@@ -15,7 +15,8 @@ import android.text.TextPaint
 import android.text.TextUtils
 import com.vigil.engine.Look.t
 import com.vigil.engine.ui.glass.Backdrop
-import com.vigil.engine.ui.glass.Contrast
+import com.vigil.engine.ui.glass.AdaptiveInk
+import com.vigil.engine.ui.glass.GlassSamples
 import com.vigil.engine.ui.glass.GlassPane
 import com.vigil.engine.ui.glass.GlassStyle
 import com.vigil.engine.ui.kit.Icon
@@ -34,8 +35,20 @@ internal abstract class WidgetTile(c: Context, behind: Backdrop, val kind: Widge
     protected var palette = Ui.colors(c)
         private set
     protected val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
-    protected val accent get() = ink(palette.accent, 124)
-    protected fun ink(color: Int, amount: Int) = Contrast.mix(color, palette.text, amount) or (255 shl 24)
+    private var ink = AdaptiveInk.choose(intArrayOf(palette.window))
+    protected val textColor get() = ink.foreground
+    protected var accent = textColor
+        private set
+    protected var secondary = textColor
+        private set
+    protected val ring = IntArray(3)
+    private fun colors() {
+        accent = ink.readable(palette.accent)
+        secondary = ink.readable(palette.text2)
+        ring[0] = ink.readable(palette.green)
+        ring[1] = accent
+        ring[2] = ink.readable(palette.yellow)
+    }
     protected fun font(size: Float, weight: Int, center: Boolean = true) = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Ui.face(context, weight)
         textSize = size
@@ -56,6 +69,12 @@ internal abstract class WidgetTile(c: Context, behind: Backdrop, val kind: Widge
     }.apply { opacityOnly = true }
 
     init {
+        samples = GlassSamples(behind, 20, 10) {
+            val start = if (kind == WidgetKind.GAME) 7 else 2
+            ink = AdaptiveInk.choose(it.region(start, 19, 1, 9), target = 5.5)
+            colors()
+            invalidate()
+        }
         isClickable = true
         isFocusable = true
         defaultFocusHighlightEnabled = false
@@ -82,6 +101,7 @@ internal abstract class WidgetTile(c: Context, behind: Backdrop, val kind: Widge
 
     fun restyle() {
         palette = Ui.colors(context)
+        colors()
         onSharedPreferenceChanged(com.vigil.engine.Store.prefs(context), null)
         invalidate()
     }
@@ -111,6 +131,7 @@ internal abstract class WidgetTile(c: Context, behind: Backdrop, val kind: Widge
         val save = canvas.save()
         canvas.clipPath(curve)
         super.onDraw(canvas)
+        canvas.drawColor(ink.overlay)
         canvas.scale(sx, sy)
         drawContent(canvas)
         canvas.restoreToCount(save)
@@ -161,9 +182,9 @@ internal class ClockTile(c: Context, behind: Backdrop) : WidgetTile(c, behind, W
 
     override fun drawContent(canvas: Canvas) {
         weekday.color = accent
-        numeral.color = palette.text
-        month.color = ink(palette.text2, 140)
-        hour.color = palette.text
+        numeral.color = textColor
+        month.color = secondary
+        hour.color = textColor
         val x = SIDE / 2
         canvas.drawText(day, x, PAD + 10, weekday)
         canvas.drawText(number, x, 63f, numeral)
@@ -199,23 +220,19 @@ internal class MachineTile(c: Context, behind: Backdrop) : WidgetTile(c, behind,
 
     override fun drawContent(canvas: Canvas) {
         val x = SIDE / 2
-        digits.color = palette.text
+        digits.color = textColor
         pen.style = Paint.Style.STROKE
         pen.strokeWidth = 3.5f
         for (i in values.indices) {
-            val color = when (i) {
-                0 -> palette.green
-                1 -> palette.accent
-                else -> palette.yellow
-            }
+            val color = ring[i]
             val r = x - PAD - pen.strokeWidth / 2 - i * 5f
-            pen.color = ink(color, 32)
+            pen.color = color
             pen.alpha = 50
             canvas.drawCircle(x, x, r, pen)
             pen.alpha = 255
             if (values[i] > 0) canvas.drawArc(x-r, x-r, x+r, x+r, -90f, values[i] * 3.6f, false, pen)
             val y = x + (i - 1) * Type.BODY
-            icons[i].draw(canvas, x - 16, y, Type.BODY, ink(color, 96), values[i].coerceAtLeast(0) / 100f)
+            icons[i].draw(canvas, x - 16, y, Type.BODY, color, values[i].coerceAtLeast(0) / 100f)
             canvas.drawText(labels[i], x + 7, y + 4, digits)
         }
     }
@@ -226,6 +243,12 @@ internal class GameTile(c: Context, behind: Backdrop) : WidgetTile(c, behind, Wi
     private val title = font(Type.HEAD, 650, false)
     private val note = font(Type.NOTE, 500, false)
     private val image = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val iconRect = android.graphics.RectF().apply {
+        val x = (SIDE - PAD - Dim.LIGHT_GAP) / 2
+        val r = Dim.DOCK_ICON / 2
+        set(x - r, SIDE / 2 - r, x + r, SIDE / 2 + r)
+    }
+    private var icon: Bitmap? = null
     private var cover: Bitmap? = null
     private var hasGame = false
     private var name = ""
@@ -235,6 +258,7 @@ internal class GameTile(c: Context, behind: Backdrop) : WidgetTile(c, behind, Wi
     private val start = coverWidth - Dim.LIGHT_GAP
 
     fun clearCover() {
+        icon = null
         image.shader = null
         cover = null
     }
@@ -261,22 +285,24 @@ internal class GameTile(c: Context, behind: Backdrop) : WidgetTile(c, behind, Wi
         val full = game?.title ?: t("Thêm game", "Add a game")
         val last = WidgetText.played(game?.lastPlayed, data.now)
         val description = if (game == null) full else t("Chơi $full", "Play $full") + if (last.isEmpty()) "" else ", $last"
-        if (description == contentDescription && label == caption && cover === art) return
+        if (description == contentDescription && label == caption && cover === art && icon === game?.icon) return
         contentDescription = description
         hasGame = game != null
         caption = label
         name = TextUtils.ellipsize(full, title, WIDE - start - PAD, TextUtils.TruncateAt.END).toString()
         detail = last
         if (cover !== art) setCover(art)
+        icon = game?.icon
         invalidate()
     }
 
     override fun drawContent(canvas: Canvas) {
         if (cover?.isRecycled == false) canvas.drawRect(0f, 0f, coverWidth, SIDE, image)
-        else Icon.GAMEPAD.draw(canvas, start / 2, SIDE / 2, Dim.DOCK_ICON, accent)
+        else if (icon?.isRecycled == false) canvas.drawBitmap(requireNotNull(icon), null, iconRect, image)
+        else if (!hasGame) Icon.GAMEPAD.draw(canvas, start / 2, SIDE / 2, Dim.DOCK_ICON, accent)
         heading.color = accent
-        title.color = palette.text
-        note.color = ink(palette.text2, 135)
+        title.color = textColor
+        note.color = secondary
         canvas.drawText(caption, start, 26f, heading)
         canvas.drawText(name, start, if (detail.isEmpty()) 56f else 49f, title)
         if (detail.isNotEmpty()) canvas.drawText(detail, start, 66f, note)

@@ -53,6 +53,7 @@ internal class DockWave(
             centers = FloatArray(cells.size)
             lens = DockLens(cells.size)
         }
+        for (i in cells.indices) lens.slots[i] = cells[i].slot
         if (active) schedule()
     }
 
@@ -145,10 +146,10 @@ internal class DockWave(
         for (i in cells.indices) {
             val c = cells[i]
             centers[i] = host.center(c)
-            if (abs(centers[i] - x) <= pitch * .5f) next = c
+            if (abs(centers[i] - x) <= c.width * .5f) next = c
         }
         val room = 2f * (glass.left - host.inset).coerceAtLeast(0)
-        lens.solve(centers, x, pitch, size, zoom * amount.value, room, rail.left.toFloat(), rail.width.toFloat())
+        lens.solve(centers, x, pitch, zoom * amount.value, room, rail.left.toFloat(), rail.width.toFloat())
         glass.scaleX = 1f + minOf(room, lens.extra + gapWidth.value) / glass.width.coerceAtLeast(1)
         var moving = false
         for (i in cells.indices) {
@@ -156,10 +157,11 @@ internal class DockWave(
             c.gap.advance(dt)
             if (c.gap.running) moving = true
             c.translationX = lens.shift[i] + c.gap.value
-            c.image.scaleX = lens.scale[i]
-            c.image.scaleY = lens.scale[i]
-            c.dividerAfter?.translationX = lens.shift[i] + size * (lens.scale[i] - 1f) / 2 + c.gap.value
+            c.artwork.scaleX = lens.scale[i]
+            c.artwork.scaleY = lens.scale[i]
+            c.dividerAfter?.translationX = c.translationX + c.slot * (lens.scale[i] - 1f) / 2
         }
+        host.updateIndicators()
         if (active && next !== over && next != null && over != null)
             host.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         if ((active && next != null && next !== over) || amount.value == 0f) {
@@ -190,12 +192,13 @@ internal class DockWave(
         pendingScroll = 0f
         edge = 0f
         glass.scaleX = 1f
-        for (c in cells) {
+        for (i in cells.indices) {
+            val c = cells[i]
             c.gap.snap(0f)
             c.translationX = 0f
             c.dividerAfter?.translationX = 0f
-            c.image.scaleX = 1f
-            c.image.scaleY = 1f
+            c.artwork.scaleX = 1f
+            c.artwork.scaleY = 1f
         }
     }
 }

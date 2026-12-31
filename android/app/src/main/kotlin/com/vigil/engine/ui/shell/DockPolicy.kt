@@ -2,6 +2,26 @@ package com.vigil.engine.ui.shell
 
 import kotlin.math.abs
 
+/** Ảnh nằm giữa ô. Huy hiệu đi theo góc ảnh, cả khi cửa sổ đứng. */
+internal class DockPreview(width: Int, height: Int, size: Int) {
+    private val scale = minOf(size * 1.45f / width, size.toFloat() / height)
+    val image = Box(0f, 0f, width * scale, minOf(size.toFloat(), height * scale))
+    val badge = size * .4f
+    val slot = maxOf(size.toFloat(), image.w)
+    init {
+        image.x = (slot - image.w) / 2
+        image.y = (size - image.h) / 2
+    }
+    val badgeX = (image.right - badge * .85f).coerceIn(0f, slot - badge)
+    val badgeY = (image.bottom - badge * .7f).coerceIn(0f, size - badge)
+}
+
+/** Đổi vị trí chấm về tọa độ mẫu trước khi kính phóng quanh tâm. */
+internal fun dockSample(x: Float, width: Int, scale: Float, columns: Int): Int {
+    val local = (x - width * .5f) / scale + width * .5f
+    return (local * columns / width).toInt().coerceIn(0, columns - 1)
+}
+
 internal fun dockScale(distance: Float, zoom: Float): Float {
     if (abs(distance) >= 2.5f) return 1f
     return 1f + zoom * .5f * (1f + kotlin.math.cos(distance * (Math.PI / 2.5)).toFloat())
@@ -107,16 +127,17 @@ internal class DockTrack {
 
 /** Cộng đúng phần nở của mỗi ảnh, kể cả hai nửa ô ngoài cùng. */
 internal class DockLens(n: Int) {
+    val slots = IntArray(n)
     val scale = FloatArray(n)
     val shift = FloatArray(n)
     var extra = 0f
         private set
-    fun solve(centers: FloatArray, finger: Float, pitch: Int, size: Int, zoom: Float,
+    fun solve(centers: FloatArray, finger: Float, pitch: Int, zoom: Float,
               room: Float, left: Float, width: Float) {
         var total = 0f
         for (i in centers.indices) {
             val k = dockScale((finger - centers[i]) / pitch, zoom)
-            val grow = size * (k - 1f)
+            val grow = slots[i] * (k - 1f)
             shift[i] = total + grow / 2f
             scale[i] = k
             total += grow

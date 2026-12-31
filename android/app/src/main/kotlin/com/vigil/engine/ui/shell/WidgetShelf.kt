@@ -6,12 +6,14 @@ import com.vigil.engine.Covers
 import com.vigil.engine.DesktopActivity
 import com.vigil.engine.Program
 import com.vigil.engine.ui.glass.Backdrop
+import com.vigil.engine.ui.kit.GameArt
 import com.vigil.engine.ui.theme.Ui
 
 /** Nối dữ liệu Desktop với các ô, giữ tối đa một bìa và không đọc ảnh theo nhịp đồng hồ. */
 internal class WidgetShelf(
     private val a: DesktopActivity, behind: Backdrop, private val icons: View
 ) : View.OnAttachStateChangeListener {
+    private var dark = false
     private var selected: Program? = null
     private var job: Core.Job? = null
     private var game: WidgetGame? = null
@@ -44,7 +46,9 @@ internal class WidgetShelf(
         val recent = recentProgram(shelf.order.recent, shelf.programs)
         val worker = shelf.worker
         val request = worker.job
-        if (recent !== selected || request !== job) {
+        val night = Ui.dark(a)
+        if (recent !== selected || request !== job || night != dark) {
+            dark = night
             selected = recent
             job = request
             game = recent?.let { p -> WidgetGame(p.name) { a.run(p) } }
@@ -52,10 +56,16 @@ internal class WidgetShelf(
             if (recent != null && entry != null && worker.active && view.isAttachedToWindow) {
                 val size = Ui.px(a, WidgetLayout.SIDE)
                 worker.execute {
-                    val image = Covers.picture(a, recent, size) ?: return@execute
+                    val image = Covers.picture(a, recent, size)
+                    // Covers cũng trả về biểu tượng EXE, kể cả ảnh vuông kín bốn góc.
+                    val cover = image?.takeIf {
+                        recent.library && (!GameArt.isBadge(it.width, it.height) ||
+                            GameArt.isPicture(it) && !it.sameAs(Covers.picture(a, Program(recent.name, recent.exe), size)))
+                    }
+                    val icon = if (cover == null) shelf.dockIcon(recent, image, night) else null
                     a.runOnUiThread {
                         if (game === entry && view.isAttachedToWindow && worker.active && worker.job === request) {
-                            game = entry.copy(cover = image)
+                            game = entry.copy(cover = cover, icon = icon)
                             view.refresh()
                         }
                     }

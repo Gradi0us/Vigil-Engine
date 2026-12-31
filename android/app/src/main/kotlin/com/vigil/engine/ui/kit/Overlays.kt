@@ -18,6 +18,29 @@ import com.vigil.engine.ui.theme.Type
 import com.vigil.engine.ui.theme.Ui
 import kotlin.math.abs
 
+/** Đo nhãn trước để không ép nút cuối về chiều rộng 0 khi phông lớn. */
+internal class DialogActions(c: Context) : KitLine(c) {
+    private val gap = px(Dim.GAP)
+    init { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val natural = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        var width = 0
+        for (i in 0 until childCount) {
+            val child = getChildAt(i)
+            child.measure(natural, natural)
+            width += child.measuredWidth + if (i == 0) 0 else gap
+        }
+        val stack = MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED &&
+            width > MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+        orientation = if (stack) VERTICAL else HORIZONTAL
+        for (i in 0 until childCount) {
+            (getChildAt(i).layoutParams as LayoutParams).leftMargin = if (!stack && i > 0) gap else 0
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+}
+
 open class Sheet(
     c: Context, title: String, content: View,
     confirm: String = Look.t("Xong", "Done"), cancel: String = Look.t("Hủy", "Cancel"),
@@ -54,11 +77,10 @@ open class Sheet(
         val body = ScrollView(c)
         body.addView(content, MATCH, WRAP)
         panel.addView(body, LinearLayout.LayoutParams(MATCH, WRAP, 1f))
-        val actions = KitLine(c)
-        actions.gravity = Gravity.END
+        val actions = DialogActions(c)
         actions.setPadding(0, pad, 0, 0)
-        actions.addView(secondary)
-        actions.addView(primary, LinearLayout.LayoutParams(WRAP, WRAP).apply { leftMargin = pad })
+        actions.addView(secondary, WRAP, WRAP)
+        actions.addView(primary, WRAP, WRAP)
         panel.addView(actions, MATCH, WRAP)
         primary.setOnClickListener { dismiss(true) }
         secondary.setOnClickListener { dismiss() }
@@ -99,9 +121,16 @@ open class Sheet(
         if (hiding || !isEnabled) return true
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
             when (event.keyCode) {
-                KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BACK -> { dismiss(); return true }
-                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                    if (secondary.isFocused) secondary.performClick() else primary.performClick()
+                KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_BUTTON_B -> {
+                    dismiss()
+                    return true
+                }
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A -> {
+                    val focus = findFocus()
+                    if (focus is android.widget.EditText && !focus.isSingleLine &&
+                        event.keyCode != KeyEvent.KEYCODE_BUTTON_A) return super.dispatchKeyEvent(event)
+                    if (focus?.isClickable == true && focus !is android.widget.EditText) focus.performClick()
+                    else primary.performClick()
                     return true
                 }
                 KeyEvent.KEYCODE_TAB -> {

@@ -112,6 +112,11 @@ internal class ProgramShelf(val a: DesktopActivity, state: Bundle?) {
             }
         }
     }
+    fun dockIcon(p: Program, image: Bitmap?, dark: Boolean): Bitmap {
+        val size = Ui.px(a, 64).coerceIn(2, 512)
+        return if (image != null) AppIcon.plate(image, size, dark)
+            else AppIcon.letter(p.displayTitle, size, dark, Ui.face(a, 600))
+    }
     fun icon(p: Program, view: ImageView, cover: Boolean = false) {
         val key = imageKey(p, cover)
         view.tag = key
@@ -126,11 +131,7 @@ internal class ProgramShelf(val a: DesktopActivity, state: Bundle?) {
             if (ref.get() == null) return@execute
             val b = pics.get(key) ?: run {
                 val image = Covers.picture(a, p, size)
-                when {
-                    cover -> GameArt.cover(p.displayTitle, image, size)
-                    image != null -> AppIcon.plate(image, size, dark)
-                    else -> AppIcon.letter(p.displayTitle, size, dark, Ui.face(a, 600))
-                }
+                if (cover) GameArt.cover(p.displayTitle, image, size) else dockIcon(p, image, dark)
             }
             a.runOnUiThread {
                 val target = ref.get() ?: return@runOnUiThread

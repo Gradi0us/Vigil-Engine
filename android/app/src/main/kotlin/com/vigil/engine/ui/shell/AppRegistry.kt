@@ -2,7 +2,6 @@ package com.vigil.engine.ui.shell
 
 import com.vigil.engine.*
 import android.content.*
-import android.graphics.Bitmap
 import android.graphics.RectF
 import android.view.Gravity
 import android.view.View
@@ -126,7 +125,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
             "library" -> {
                 open("library")
                 if (!Ui.startDesktop(a)) root.post {
-                    if (library.alive && front === library) library.host.zoom()
+                    if (library.alive && front === library) wm.startMaximized(library.id)
                 }
             }
             "start", "settings" -> open(place.page)
@@ -150,6 +149,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         open("files")
     }
     fun trash() = openFiles(files.trash)
+    fun trashFull() = trashHasItems(files.trash)
     fun trashMenu() = files.trashMenu()
     fun search() { open("start"); launcher.find() }
     fun host(page: String) {
@@ -166,14 +166,6 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
     private class SettingsWindow(val game: Program?, private val delegate: SettingsApp) : VigilApp by delegate {
         override val id = game?.let { "settings:" + it.exe.path } ?: "settings"
         override val name get() = game?.name ?: delegate.name
-        var content: View? = null
-        override fun view(host: WindowHost) = delegate.view(host).also { content = it }
-        override fun closed() { content = null; delegate.closed() }
-    }
-    fun snapshot(app: VigilApp): Bitmap? = when (app) {
-        is DesktopApp -> app.snapshot()
-        is SettingsWindow -> app.content?.let(::previewOf)
-        else -> null
     }
     fun settings(p: Program) {
         val app = settingsApp(p)
@@ -276,6 +268,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         language = Look.vi()
         lastPalette = Ui.colors(a)
         shelf.trim()
+        wm.restyle()
         wm.list.filterIsInstance<DesktopApp>().forEach { it.rebuild() }
         if (a.open) try { a.startForegroundService(Intent(a, DeskKeep::class.java)) } catch (_: IllegalStateException) {}
         a.paper.refresh()
@@ -339,14 +332,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         }
         return true
     }
-    fun about() {
-        val m = android.app.ActivityManager.MemoryInfo()
-        a.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(m)
-        val memory = android.text.format.Formatter.formatFileSize(a, m.totalMem)
-        GlassDialog(a).setTitle(t("Về máy này", "About this PC"))
-            .setMessage("Vigil PC · ${android.os.Build.MODEL}\nAndroid ${android.os.Build.VERSION.RELEASE} · $memory RAM\n${a.wide} × ${a.high}")
-            .setPositiveButton(t("Đóng", "Close"), null).show()
-    }
+    fun about() = showAboutPanel()
     fun power(restart: Boolean) {
         val title = if (restart) t("Khởi động lại PC", "Restart PC") else t("Tắt PC", "Shut down PC")
         GlassDialog(a).setTitle(title)

@@ -251,7 +251,9 @@ class BitmapBackdrop(private val anchor: View? = null) : Backdrop {
         if (!full) canvas.translate(bounds.left, bounds.top)
         canvas.scale((if (full) view.width.toFloat() else bounds.width()) / image.width,
             (if (full) view.height.toFloat() else bounds.height()) / image.height)
-        if (GlassTier.current(canvas.isHardwareAccelerated) == GlassTier.BITMAP) preview?.draw(canvas, (pane as? GlassPane)?.glass)
+        if (pane is GlassPane && pane.glass === GlassStyle.MENU_BAR && image.config != Bitmap.Config.HARDWARE)
+            canvas.drawBitmap(image, null, imageRect, paint)
+        else if (GlassTier.current(canvas.isHardwareAccelerated) == GlassTier.BITMAP) preview?.draw(canvas, (pane as? GlassPane)?.glass)
         else canvas.drawBitmap(image, null, imageRect, paint)
         canvas.restore()
     }

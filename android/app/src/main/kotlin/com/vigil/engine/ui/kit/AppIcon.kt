@@ -6,11 +6,29 @@ import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import android.util.LruCache
+import com.vigil.engine.DesktopActivity
+import com.vigil.engine.Engine
+import java.io.File
+import java.nio.file.Files
 
-/** Dựng ở cỡ đích, không tạo hình hay đổ bóng lại khi Dock phóng to. */
+internal fun trashHasItems(folder: File): Boolean {
+    val path = folder.toPath()
+    return try {
+        Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+            Files.newDirectoryStream(path).use { it.iterator().hasNext() }
+    } catch (_: java.io.IOException) {
+        false
+    } catch (_: java.nio.file.DirectoryIteratorException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+}
+
+/** Dựng sẵn tới cỡ phóng tiêu chuẩn của Dock. */
 object AppIcon {
     enum class Kind(val light: Int, val deep: Int) {
         APPS(0xffbd72e5.toInt(), 0xff8131bc.toInt()),
@@ -60,83 +78,65 @@ object AppIcon {
         return bitmap
     }
 
-    fun own(kind: Kind, size: Int, dark: Boolean = false) = tile(size, kind.light, kind.deep, dark) { p ->
-        val mark = Path().apply {
-            when (kind) {
-                Kind.APPS -> for (x in 22..56 step 34) for (y in 22..56 step 34) {
-                    addRoundRect(x.toFloat(), y.toFloat(), x+22f, y+22f, 2f, 2f, Path.Direction.CW)
-                }
-                Kind.FILES -> {
-                    moveTo(18f, 68f)
-                    lineTo(18f, 31f)
-                    quadTo(18f, 25f, 24f, 25f)
-                    lineTo(39f, 25f)
-                    lineTo(49f, 35f)
-                    lineTo(76f, 35f)
-                    quadTo(82f, 35f, 82f, 41f)
-                    lineTo(82f, 68f)
-                    quadTo(82f, 74f, 76f, 74f)
-                    lineTo(24f, 74f)
-                    quadTo(18f, 74f, 18f, 68f)
-                    close()
-                    moveTo(18f, 45f)
-                    lineTo(82f, 45f)
-                }
-                Kind.LIBRARY -> {
-                    moveTo(36f, 29f)
-                    lineTo(64f, 29f)
-                    cubicTo(75f, 29f, 78f, 36f, 81f, 50f)
-                    lineTo(84f, 65f)
-                    cubicTo(86f, 76f, 78f, 79f, 71f, 72f)
-                    lineTo(61f, 62f)
-                    lineTo(39f, 62f)
-                    lineTo(29f, 72f)
-                    cubicTo(22f, 79f, 14f, 76f, 16f, 65f)
-                    lineTo(19f, 50f)
-                    cubicTo(22f, 36f, 25f, 29f, 36f, 29f)
-                    close()
-                    moveTo(29f, 46f); lineTo(43f, 46f)
-                    moveTo(36f, 39f); lineTo(36f, 53f)
-                    moveTo(60f, 50f); lineTo(60.2f, 50f)
-                    moveTo(69f, 42f); lineTo(69.2f, 42f)
-                }
-                Kind.SETTINGS -> {
-                    val angles = doubleArrayOf(-15.0, -8.0, 8.0, 15.0)
-                    for (tooth in 0..7) {
-                        val angle = tooth * 45 - 90
-                        for (point in 0..3) {
-                            val a = Math.toRadians(angle + angles[point])
-                            val r = if (point == 1 || point == 2) 31f else 25f
-                            val x = 50f + r * kotlin.math.cos(a).toFloat()
-                            val y = 50f + r * kotlin.math.sin(a).toFloat()
-                            if (tooth == 0 && point == 0) moveTo(x, y) else lineTo(x, y)
-                        }
-                    }
-                    close()
-                    addCircle(50f, 50f, 12f, Path.Direction.CW)
-                }
-                Kind.WINDOWS -> {
-                    addRoundRect(20f, 25f, 47f, 55f, 2f, 2f, Path.Direction.CW)
-                    addRoundRect(57f, 25f, 80f, 39f, 2f, 2f, Path.Direction.CW)
-                    addRoundRect(20f, 65f, 47f, 76f, 2f, 2f, Path.Direction.CW)
-                    addRoundRect(57f, 49f, 80f, 76f, 2f, 2f, Path.Direction.CW)
-                }
-                Kind.TRASH -> {
-                    moveTo(22f, 31f); lineTo(78f, 31f)
-                    moveTo(40f, 30f); lineTo(40f, 21f); lineTo(60f, 21f); lineTo(60f, 30f)
-                    moveTo(29f, 32f); lineTo(33f, 78f); lineTo(67f, 78f); lineTo(71f, 32f)
-                    moveTo(43f, 44f); lineTo(44f, 65f)
-                    moveTo(57f, 44f); lineTo(56f, 65f)
-                }
-            }
+    private data class Key(val kind: Kind, val size: Int, val dark: Boolean, val full: Boolean)
+    private val cache = object : LruCache<Key, Bitmap>(4 * 1024 * 1024) {
+        override fun sizeOf(key: Key, value: Bitmap) = value.allocationByteCount
+    }
+
+    // Dock hiện chỉ truyền loại, kích thước và giao diện. Chỉ xem mục đầu tiên khi dựng lại ô.
+    private fun trashFull(): Boolean {
+        val desktop = Engine.listener as? DesktopActivity ?: return false
+        return trashHasItems(File(desktop.filesDir, "desktop-trash"))
+    }
+
+    fun own(kind: Kind, size: Int, dark: Boolean = false): Bitmap =
+        own(kind, size, dark, kind == Kind.TRASH && trashFull())
+
+    fun own(kind: Kind, size: Int, dark: Boolean, full: Boolean): Bitmap {
+        val pixels = (size * 1.55f + .5f).toInt()
+        val key = Key(kind, pixels, dark, full && kind == Kind.TRASH)
+        return cache.get(key) ?: Bitmap.createBitmap(pixels, pixels, Bitmap.Config.ARGB_8888).also {
+            val canvas = Canvas(it)
+            canvas.scale(pixels / 100f, pixels / 100f)
+            IconCanvas(canvas).draw(kind, dark, key.full)
+            cache.put(key, it)
         }
-        p.style = Paint.Style.STROKE
-        p.strokeCap = Paint.Cap.ROUND
-        p.strokeJoin = Paint.Join.ROUND
-        p.strokeWidth = 5.2f
-        p.color = Color.WHITE
-        p.setShadowLayer(2f, 0f, 1.5f, 0x38031229)
-        drawPath(mark, p)
+    }
+
+    private class IconCanvas(val canvas: Canvas) : AppArt<Path>() {
+        private val brush = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        override fun path(build: Pen.() -> Unit) = Path().also {
+            build(object : Pen {
+                override fun move(x: Float, y: Float) = it.moveTo(x, y)
+                override fun line(x: Float, y: Float) = it.lineTo(x, y)
+                override fun curve(a: Float, b: Float, c: Float, d: Float, x: Float, y: Float) =
+                    it.cubicTo(a, b, c, d, x, y)
+                override fun close() = it.close()
+            })
+        }
+        override fun rect(x: Int, y: Int, w: Int, h: Int, r: Int) = Path().apply {
+            addRoundRect(x.toFloat(), y.toFloat(), (x+w).toFloat(), (y+h).toFloat(),
+                r.toFloat(), r.toFloat(), Path.Direction.CW)
+        }
+        override fun oval(x: Int, y: Int, rx: Int, ry: Int) = Path().apply {
+            addOval((x-rx).toFloat(), (y-ry).toFloat(), (x+rx).toFloat(), (y+ry).toFloat(), Path.Direction.CW)
+        }
+        override fun paint(shape: Path, colors: IntArray, x: Int, y: Int, endX: Int, endY: Int,
+                           stroke: Float, dy: Float) {
+            brush.style = if (stroke == 0f) Paint.Style.FILL else Paint.Style.STROKE
+            brush.strokeWidth = stroke
+            brush.color = if (colors.size == 1) colors[0] else Color.WHITE
+            brush.shader = if (colors.size == 1) null else LinearGradient(x.toFloat(), y.toFloat(),
+                endX.toFloat(), endY.toFloat(), colors, null, Shader.TileMode.CLAMP)
+            canvas.save()
+            canvas.translate(0f, dy)
+            canvas.drawPath(shape, brush)
+            canvas.restore()
+        }
     }
 
     internal fun letter(title: String, size: Int, dark: Boolean, face: Typeface): Bitmap {

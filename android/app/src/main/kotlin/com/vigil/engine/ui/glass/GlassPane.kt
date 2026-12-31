@@ -58,6 +58,7 @@ open class GlassPane(c: Context, val glass: GlassStyle, vararg val behind: Backd
     private var palette = Ui.colors(c)
     private var amount = Ui.glassAmount(c)
     private val finish = GlassFinish(glass, palette, resources.displayMetrics.density)
+    internal var samples: GlassSamples? = null
     private val probe = if (glass.text && glass !== GlassStyle.SIDEBAR) TintProbe() else null
     private var opacity = 255
     private var version = -1
@@ -140,6 +141,7 @@ open class GlassPane(c: Context, val glass: GlassStyle, vararg val behind: Backd
     override fun onPreDraw(): Boolean {
         global.reset()
         transformMatrixToGlobal(global)
+        samples?.update(this, palette, glass.opacity(amount))
         val current = source.version
         val level = GlassTier.current(isHardwareAccelerated)
         val r = bounds()
@@ -156,7 +158,7 @@ open class GlassPane(c: Context, val glass: GlassStyle, vararg val behind: Backd
 
     private fun measureTint(r: RectF) {
         val minimum = glass.opacity(amount)
-        opacity = if (probe == null || minimum == 255) minimum
+        opacity = if (samples != null || probe == null || minimum == 255) minimum
         else probe.measure(this, source, r, palette, minimum)
     }
 

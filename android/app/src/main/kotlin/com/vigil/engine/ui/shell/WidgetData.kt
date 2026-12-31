@@ -13,7 +13,7 @@ import kotlin.math.roundToInt
 
 internal data class WidgetGame(
     val title: String, val cover: Bitmap? = null, val lastPlayed: LocalDateTime? = null,
-    val play: () -> Unit
+    val icon: Bitmap? = null, val play: () -> Unit
 )
 
 internal data class WidgetData(

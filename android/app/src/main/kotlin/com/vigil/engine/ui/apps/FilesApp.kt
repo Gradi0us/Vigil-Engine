@@ -149,6 +149,7 @@ internal class FilesApp(a: DesktopActivity) : DesktopApp(a, "files", AppIcon.Kin
                 GameDeparture.fileWrites--
                 if (!a.isDestroyed && shelf.worker.active) {
                     if (error != null) a.toast(t("Không thể hoàn tất", "Could not finish") + " · " + error.userText())
+                    apps.dock.refresh()
                     refresh()
                     shelf.reload()
                 }

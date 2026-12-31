@@ -59,6 +59,7 @@ internal fun WindowFrame.snapshot(limit: Int): Bitmap? {
         canvas.clipPath(Path().apply {
             addRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, Path.Direction.CW)
         })
+        canvas.drawColor(Ui.colors(context).window)
         draw(canvas)
         bitmap
     } catch (_: OutOfMemoryError) {

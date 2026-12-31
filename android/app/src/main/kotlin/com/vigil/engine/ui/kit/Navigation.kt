@@ -17,7 +17,7 @@ import com.vigil.engine.ui.theme.Ui
 internal fun sidebarScroll(content: View) = ScrollView(content.context).apply {
     isVerticalScrollBarEnabled = false
     isVerticalFadingEdgeEnabled = true
-    setFadingEdgeLength(px(Dim.GAP))
+    setFadingEdgeLength(px(Dim.SIDE_ROW))
     overScrollMode = View.OVER_SCROLL_NEVER
     content.setPaddingRelative(content.paddingStart, content.paddingTop, content.paddingEnd, px(Dim.GROUP_GAP))
     addView(content, MATCH, WRAP)

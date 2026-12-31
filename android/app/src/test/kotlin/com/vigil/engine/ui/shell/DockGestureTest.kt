@@ -20,9 +20,9 @@ class DockGestureTest {
 
     @Test fun lensPreservesSpacingAndTracksGlassEdges() {
         val centers = FloatArray(10) { 26f + it * 52f }
-        val wave = DockLens(10)
+        val wave = DockLens(10).apply { slots.fill(46) }
         for (x in 0..520) {
-            wave.solve(centers, x.toFloat(), 52, 46, 1f, 200f, 0f, 520f)
+            wave.solve(centers, x.toFloat(), 52, 1f, 200f, 0f, 520f)
             var edge = -wave.extra / 2
             for (i in centers.indices) {
                 val radius = 23 * wave.scale[i]
@@ -34,14 +34,41 @@ class DockGestureTest {
         }
     }
 
+    @Test fun wideThumbnailKeepsBothGapsDuringMagnification() {
+        val centers = floatArrayOf(26f, 88f, 150f)
+        val wave = DockLens(3)
+        wave.slots[0] = 46
+        wave.slots[1] = 66
+        wave.slots[2] = 46
+        for (x in 0..176) {
+            wave.solve(centers, x.toFloat(), 52, 1f, 200f, 0f, 176f)
+            var edge = -wave.extra / 2
+            for (i in centers.indices) {
+                val radius = wave.slots[i] * wave.scale[i] / 2
+                val center = centers[i] + wave.shift[i]
+                assertEquals(if (i == 0) 3f else 6f, center - radius - edge, .001f)
+                edge = center + radius
+            }
+            assertEquals(173f + wave.extra / 2, edge, .001f)
+        }
+    }
+
+    @Test fun indicatorFollowsTranslatedCellOnScaledGlass() {
+        assertEquals(20, dockSample(40f, 200, 1f, 100))
+        assertEquals(30, dockSample(40f, 200, 1.5f, 100))
+        assertEquals(70, dockSample(160f, 200, 1.5f, 100))
+        assertEquals(0, dockSample(-70f, 200, 1.5f, 100))
+        assertEquals(99, dockSample(250f, 200, 1.5f, 100))
+    }
+
     @Test fun lensIsContinuousAcrossCellBoundariesAndCosineEndpoints() {
         val centers = FloatArray(15) { 26f + it * 52f }
-        val wave = DockLens(15)
+        val wave = DockLens(15).apply { slots.fill(46) }
         assertEquals(1.5f, dockScale(1.25f, 1f), .00001f)
         for (room in listOf(0f, 45f, 350f)) for (x in 0..780 step 26) {
-            wave.solve(centers, x - .001f, 52, 46, 1f, room, 0f, 780f)
+            wave.solve(centers, x - .001f, 52, 1f, room, 0f, 780f)
             val before = wave.shift.copyOf()
-            wave.solve(centers, x + .001f, 52, 46, 1f, room, 0f, 780f)
+            wave.solve(centers, x + .001f, 52, 1f, room, 0f, 780f)
             assertTrue(wave.extra <= room)
             for (i in centers.indices) assertEquals(before[i], wave.shift[i], .004f)
         }

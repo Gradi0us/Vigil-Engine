@@ -10,7 +10,7 @@ import java.io.File
 /** Giữ tham chiếu mạnh tới listener đến khi vỏ rời cửa sổ. */
 object SettingsChanges {
     val keys = setOf(Ui.MODE, Ui.ACCENT, Ui.GLASS, Ui.CALM, Ui.START, Ui.DOCK_SIZE,
-        Ui.DOCK_ZOOM, Ui.DOCK_HIDE, Ui.MINIMIZE)
+        Ui.DOCK_ZOOM, Ui.DOCK_HIDE, Ui.MINIMIZE, Ui.ICON_SCALE)
 
     fun observe(shell: View, redraw: (String) -> Unit): AutoCloseable {
         val prefs = Store.prefs(shell.context)
@@ -121,8 +121,7 @@ internal class SettingsData(private val c: Context, val game: File?) {
             "slot", "drive-<id>" -> GameDrive.SLOTS.map { Option(it, Words(GameDrive(it).title())) }
             "hw.cores" -> row.options.take(Runtime.getRuntime().availableProcessors().coerceIn(1, 64) + 1)
             Store.RAM, Store.PAGE -> memory?.choices(row, current as Int).orEmpty()
-            "opt.hinh.optics" -> if (current == 1) row.options + Option(1, Words("Tự động", "Auto")) else row.options
-            else -> row.options
+            else -> row.availableOptions(current)
         }
     }
 
@@ -167,6 +166,7 @@ internal class SettingsData(private val c: Context, val game: File?) {
                 else prefs.edit().apply {
                     when (next) {
                         is Int -> putInt(k, next)
+                        is Float -> putFloat(k, next)
                         is Boolean -> putBoolean(k, next)
                         is String -> putString(k, next)
                     }

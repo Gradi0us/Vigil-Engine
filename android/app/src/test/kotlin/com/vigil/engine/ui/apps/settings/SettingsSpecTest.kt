@@ -17,7 +17,7 @@ class SettingsSpecTest {
         val cells = ref.readLines().filter { it.startsWith("| `") }.map { it.split('|') }
         val keys = cells.map { it[1].trim().trim('`') }
         assertEquals(keys.size, keys.toSet().size)
-        assertEquals(spec.keys, keys.toSet())
+        assertEquals(spec.keys, keys.toSet() + "ui.icon.scale")
         for ((key, fields) in keys.zip(cells)) {
             for (setting in spec.rows.filter { it.key == key || it.gameKey == key }) {
                 val value = if (setting.gameKey == key) "inherit" else setting.default
@@ -39,12 +39,72 @@ class SettingsSpecTest {
                 assertEquals(Kind.PAGE, row(it).kind)
                 assertEquals(s.section, row(it).section)
             }
-            if (s.kind == Kind.SLIDER) assertTrue(s.default as Int in s.range)
+            if (s.kind == Kind.SLIDER) assertTrue(s.percent(s.default) in s.range)
             if (s.options.isNotEmpty()) {
                 assertTrue(s.id, s.default in values(s.id))
                 assertEquals(s.options.size, values(s.id).distinct().size)
             }
         }
+    }
+
+    @Test fun desktopIconScaleUsesFloatAndFivePercentSteps() {
+        val icon = row("ui.icon.scale")
+        assertEquals(Section.DESK, icon.section)
+        assertEquals("ui.icon.scale", icon.key)
+        assertEquals(1f, icon.default)
+        assertEquals(75..150, icon.range)
+        assertEquals(5, icon.percentStep)
+        assertEquals(15, icon.divisions)
+        assertEquals(100, icon.sliderPercent(icon.sliderPosition(icon.percent(icon.default))))
+        assertEquals(100, icon.percent(null))
+        assertEquals(100, icon.percent(Float.NaN))
+        assertEquals(75, icon.percent(0f))
+        assertEquals(150, icon.percent(2f))
+        assertEquals(105, icon.percent(1.04f))
+        for (percent in 75..150 step 5) {
+            assertEquals(percent, icon.sliderPercent(icon.sliderPosition(percent)))
+            assertEquals(percent / 100f, icon.sliderValue(percent))
+            assertEquals(percent, icon.percent(icon.sliderValue(percent)))
+        }
+        assertTrue(icon.id in SettingsChanges.keys)
+        for (other in spec.rows.filter { it.kind == Kind.SLIDER && it != icon }) {
+            assertEquals(1, other.percentStep)
+            assertEquals(other.default, other.sliderValue(other.percent(other.default)))
+        }
+    }
+
+    @Test fun statusFollowsMainEffectsAndIgnoresInactiveModifiers() {
+        val saved = mutableMapOf<String, Any>("opt.hinh.tile" to 67, "opt.hinh.flow" to true)
+        assertFalse(engineEnabled(saved::get))
+        for ((key, value) in mapOf("opt.hinh.optics" to 1, "opt.hinh.net" to 3,
+            "opt.hinh.fluid" to 2, "opt.gpu.astc" to 1)) {
+            saved[key] = value
+            assertTrue(engineEnabled(saved::get))
+            saved[key] = 0
+            assertFalse(engineEnabled(saved::get))
+        }
+    }
+
+    @Test fun engineMovesWithoutChangingKeysValuesOrGameOverrides() {
+        val optics = row("opt.hinh.optics")
+        assertEquals(listOf(0, 3, 4, 5, 2, 1), optics.availableOptions(1).map { it.value })
+        assertEquals(optics.options, optics.availableOptions(0))
+        assertEquals(13, Section.entries.size)
+        assertEquals(Section.IMAGE.ordinal + 1, Section.ENGINE.ordinal)
+        val engine = spec.visible(Visibility()).filter { it.section == Section.ENGINE }
+        assertEquals(listOf("opt.hinh.optics", "opt.hinh.tile", "opt.hinh.net", "opt.hinh.fluid",
+            "opt.hinh.flow", "opt.gpu.astc"), engine.map { it.key })
+        assertEquals(listOf(0, 100, 0, 0, false, 0), engine.map { it.default })
+        assertEquals(listOf(50, 55, 67, 75, 85, 100), values("opt.hinh.tile"))
+        for (item in engine) {
+            assertEquals(item.id, item.key)
+            assertFalse(Visibility(game = true).allows(item))
+            assertTrue(item.note.vi.isNotBlank() && item.note.en.isNotBlank())
+            assertTrue(item in spec.search("Vigil Game Engine", Visibility()))
+        }
+        assertEquals(listOf("screen", "frame"), spec.visible(Visibility()).filter {
+            it.section == Section.IMAGE }.map { it.key })
+        assertEquals("screen-<id>", row("screen").keyFor(true))
     }
 
     @Test fun matchesExistingStorageDomains() {

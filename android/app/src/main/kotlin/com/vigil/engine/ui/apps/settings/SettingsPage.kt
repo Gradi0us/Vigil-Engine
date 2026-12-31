@@ -7,12 +7,6 @@ import com.vigil.engine.Look.t
 import com.vigil.engine.ui.kit.*
 import com.vigil.engine.ui.theme.*
 
-internal fun LinearLayout.addGroup(group: Group) {
-    addView(group, LinearLayout.LayoutParams(MATCH, WRAP).apply {
-        if (childCount > 0) topMargin = px(Dim.GROUP_GAP)
-    })
-}
-
 internal class SettingsPage(private val host: SettingsView, private val list: LinearLayout) {
     private val c = host.context
     private val data = host.data
@@ -22,12 +16,23 @@ internal class SettingsPage(private val host: SettingsView, private val list: Li
     private fun px(dp: Number) = Ui.px(c, dp)
 
     fun fill(rows: List<Setting>) {
-        if (rows.firstOrNull()?.section == Section.LOOK) appearance(rows)
-        else for ((heading, items) in rows.groupBy { it.group }) {
-            val group = Group(c)
-            group.header = heading.text()
-            for (item in items) group.add(make(item))
-            list.addGroup(group)
+        when (rows.firstOrNull()?.section) {
+            Section.LOOK -> appearance(rows)
+            Section.ENGINE -> engine(rows)
+            else -> for ((heading, items) in rows.groupBy { it.group }) {
+                val box = list.settingsGroup(heading.text())
+                for (item in items) box.addSetting(make(item))
+                if (!host.editing && items.first().section == Section.IMAGE) {
+                    box.addSetting(SettingLine(c, Section.ENGINE.label.text(), actions::info, "engine").apply {
+                        note = engineLink.text()
+                        onClick = host::openEngine
+                        control = Emblem(c, Icon.CHEVRON_RIGHT).apply {
+                            minimumWidth = px(Dim.HIT)
+                            minimumHeight = px(Dim.HIT)
+                        }
+                    })
+                }
+            }
         }
         when (rows.firstOrNull()?.section) {
             Section.PC -> host.load({ about(c) }) { values -> values.forEach { (key, text) -> note(key, text) } }
@@ -36,62 +41,78 @@ internal class SettingsPage(private val host: SettingsView, private val list: Li
                 host.load({ disks(c) }) { note("otg", it) }
                 host.load({ temporary(c, false) }) { info ->
                     note("clean", info.summary)
-                    (views["clean"] as? Row)?.isEnabled = info.stale > 0
+                    (views["clean"] as? SettingLine)?.control?.isEnabled = info.stale > 0
                 }
             }
             Section.MEMORY -> host.load({ memoryStats(c) }) { stats ->
                 data.memory = stats
                 for (item in rows) {
-                    val row = views[item.id] as? Row ?: continue
+                    val row = views[item.id] as? SettingLine ?: continue
                     val n = data.value(item) as? Int ?: 0
                     val info = stats.detail(item.id, n)
                     if (info.isNotEmpty()) row.note = info
-                    if (item.id == Store.RAM || item.id == Store.PAGE) row.right = choice(item, n)
+                    if (item.id == Store.RAM || item.id == Store.PAGE) row.control = choice(item, n)
                 }
             }
             else -> Unit
         }
     }
 
-    private fun note(id: String, detail: String) { (views[id] as? Row)?.note = detail }
+    private fun note(id: String, detail: String) { (views[id] as? SettingLine)?.note = detail }
+
+    private var refreshEngine: () -> Unit = {}
+
+    private fun engine(rows: List<Setting>) {
+        val intro = EngineIntro(c)
+        list.addView(intro, MATCH, WRAP)
+        refreshEngine = {
+            intro.update(engineCount { data.value(host.spec.byId.getValue(it)) })
+        }
+        refreshEngine()
+        for (item in rows) {
+            val row = make(item)
+            row.setSurface(row.rounded(Ui.colors(c).group, Dim.GROUP_R))
+            list.addView(row, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+                topMargin = px(SettingsLayout.CARD_GAP)
+            })
+        }
+        list.addView(label(c, Type.NOTE, 400, Ui.colors(c).text2).apply {
+            text = engineFooter.text()
+            setPadding(px(Dim.ROW_PAD), px(Dim.GAP), 0, 0)
+        }, MATCH, WRAP)
+    }
 
     private fun appearance(rows: List<Setting>) {
-        val box = host.column()
-        box.setSurface(box.rounded(Ui.colors(c).group, Dim.GROUP_R))
-        box.clipToOutline = true
-        list.addView(box, MATCH, WRAP)
+        val box = list.settingsGroup("")
         for (item in rows) {
-            if (box.childCount > 0) box.addView(divider(c), LinearLayout.LayoutParams(MATCH, maxOf(1, px(Dim.HAIRLINE))).apply {
-                marginStart = px(Dim.ROW_PAD)
-                marginEnd = marginStart
-            })
             val view = when (item.id) {
                 Ui.MODE -> modePicker(c, item, data.value(item), tiles) { commit(item, it) }
                 Ui.ACCENT -> accents(c, item, data.value(item)) { commit(item, it) }
                 else -> make(item)
             }
             views[item.id] = view
-            box.addView(view, MATCH, WRAP)
+            box.addSetting(view)
         }
     }
 
-    private fun make(item: Setting): Row {
-        val row = Row(c)
+    private fun make(item: Setting): SettingLine {
+        val row = SettingLine(c, item.title.text(), actions::info, item.id.takeIf { item.section == Section.ENGINE })
         views[item.id] = row
-        row.title = item.title.text()
         row.note = when (item.id) {
             "scan" -> data.profile?.scan.orEmpty()
             "folders" -> Store.folders(c).joinToString("\n") { it.path }.ifEmpty { t("Chưa thêm thư mục", "No folders added") }
             "extra" -> Store.extra(c)
             "otg", "clean", "devices", "device", "version", "physical", "free", "written" -> t("Đang đọc…", "Reading…")
-            "screen" -> if (host.editing) item.note.text() else item.note.text() + " · " + Store.screen(c)
+            "screen" -> if (host.editing) t("Khi mở toàn màn hình.", "At full-screen launch.")
+                else item.note.text() + " · " + Store.screen(c).replace("x", " × ")
             else -> item.note.text()
         }
-        if (row.note.length > 95 && item.kind != Kind.INFO && item.id != "extra") {
+        if ((item.id == "diagnostics-enabled" && PerformanceReports.available(c)) || item.id == "drive-<id>") {
             val detail = row.note
             row.info = { actions.info(row.title, detail) }
             row.note = if (item.id == "diagnostics-enabled")
-                t("Gửi thông tin phiên chơi tới Firebase.", "Send session details to Firebase.") else ""
+                t("Gửi thông tin phiên chơi tới Firebase.", "Send session details to Firebase.")
+            else t("Ổ C và save riêng cho game.", "Separate C drive and saves.")
         }
         val control = when (item.kind) {
             Kind.INFO -> null
@@ -108,9 +129,9 @@ internal class SettingsPage(private val host: SettingsView, private val list: Li
                 contentDescription = item.title.text()
                 onChange = { commit(item, it) }
             }
-            Kind.SLIDER -> percent(c, item, (data.value(item) as Int).coerceIn(item.range)) { data.save(item, it) }
+            Kind.SLIDER -> percent(c, item, item.percent(data.value(item))) { data.save(item, item.sliderValue(it)) }
         }
-        if (control != null && (item.restart || host.editing && item.key != null && item.kind != Kind.INFO)) {
+        if (control != null && item.section != Section.ENGINE && (item.restart || host.editing && item.key != null && item.kind != Kind.INFO)) {
             val side = KitLine(c)
             val label = if (item.restart) t("Khởi động lại PC", "Restart PC")
                 else if (item.key == "mask" && data.profile?.pcMode != "custom")
@@ -128,12 +149,12 @@ internal class SettingsPage(private val host: SettingsView, private val list: Li
                 } else commit(item, null)
             }
             if (item.restart) row.note = listOf(row.note, t("Cần khởi động lại PC", "Restart PC to apply"))
-                .filter(String::isNotEmpty).joinToString("\n")
+                .filter(String::isNotEmpty).joinToString(" · ")
             side.addView(button)
             side.addView(control, WRAP, WRAP)
-            row.right = side
-        } else row.right = control
-        if (item.id == "clean") row.isEnabled = false
+            row.control = side
+        } else row.control = control
+        if (item.id == "clean") row.control?.isEnabled = false
         return row
     }
 
@@ -144,6 +165,7 @@ internal class SettingsPage(private val host: SettingsView, private val list: Li
         val labels = options.map { it.label.text() }.toMutableList()
         if (at == -1) labels.add(if (item.id == Store.PAGE) "$now MB" else t("Chọn lại", "Choose again"))
         return PopButton(c, labels).apply {
+            minWidth = px(92)
             index = if (at < 0) labels.lastIndex else at
             contentDescription = item.title.text() + " · " + text
             onChange = applyChange@{
@@ -182,8 +204,9 @@ internal class SettingsPage(private val host: SettingsView, private val list: Li
                 host.change({ data.save(item, requireNotNull(next)) }, item.id == "language")
             else -> {
                 data.save(item, requireNotNull(next))
-                if (item.id in listOf(Ui.MODE, Ui.ACCENT, Ui.CALM)) host.redraw(true)
-                else if (item.id in listOf("hw.cpu", "hw.avx", "cao", "drag", "screen", "storage.temp.mode"))
+                if (item.section == Section.ENGINE) refreshEngine()
+                else if (item.id in listOf(Ui.MODE, Ui.ACCENT, Ui.CALM)) host.redraw(true)
+                else if (item.id in listOf("hw.cpu", "hw.avx", "cao", "drag", "screen", "frame", "storage.temp.mode"))
                     host.redraw()
             }
         }
