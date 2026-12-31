@@ -183,11 +183,7 @@ static void scan(const Ins *q, u32 op, Scan *s) {
     default: s->all = true; s->x = X_YIELD; return; // không rõ đọc ghi gì: coi như đọc hết
     }
 }
-static bool w4(u32 op) { // chỉ ghi 4 byte thấp của ô đích
-    if (op == OP_MOV8 || op == OP_LDC8 || op == OP_ZERO8 || op == OP_LEA || (op >= OP_ADD8 && op <= OP_SHRU8I) || op == OP_NEG8 || op == OP_NOT8 || (op >= OP_ADDD && op <= OP_NEGD) || op == OP_MADDD || (op >= OP_ADDO8 && op <= OP_MULOU8) || op == OP_SX48 || op == OP_ZX48 || op == OP_I4D || op == OP_I8D || op == OP_U4D || op == OP_U8D || op == OP_FD || op == OP_DI8 || op == OP_CONVO || op == OP_CKFIN || op == OP_LD8 || op == OP_LDFLDA || op == OP_LDS8 || op == OP_LDE8 || op == OP_LDELEMA || op == OP_LDELEMAC || op == OP_XADD8 || op == OP_XCHG8 || op == OP_CMPXCHG8 || op == OP_SQRTD || op == OP_ABSD || op == OP_FLOORD || op == OP_CEILD) return false;
-    if (op == OP_NEWALLOC || op == OP_NEWARR || op == OP_NEWDLG || op == OP_BOX || op == OP_UNBOX || op == OP_CAST || op == OP_ISINST || op == OP_GETTYPE || op == OP_TLSADDR || op == OP_CALLIC || op == OP_CALL || op == OP_CALLV || op == OP_CALLN || op == OP_CALLC || op == OP_DLGINV || op == OP_NEWOBJ || op == OP_CALLPTR || op == OP_FINCALL) return false;
-    return true;
-}
+#define w4 clr_writes4
 #define EACH(ac, g) for (i32 g = (ac)->off >> 3; g <= ((ac)->off + (i32)((ac)->n ? (ac)->n : 1) - 1) >> 3; g++)
 static inline u64 bit_of(i32 g) { const int r = greg_of[g]; return r < 0 ? 0 : 1ull << r; }
 static inline bool partial(const Acc *ac, u32 op, i32 g) { return (ac->k & APART) || (!ac->n && (gf[g] & 2) && w4(op)); }

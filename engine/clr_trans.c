@@ -165,10 +165,15 @@ static void load_mem(Tr *t, Class *c, Ent *p, i32 off) { // p: con trỏ hoặc 
     if (c->st == S_VT && c->vsize == 8) emit(t, OP_LD8, d, a, off, NULL); else if (c->st == S_VT && c->vsize == 16) emit(t, OP_LD16, d, a, off, NULL);
     else emit(t, op_ld[c->st], d, a, off, PU(c->vsize));
 }
+bool clr_writes4(u32 op) { // chỉ ghi 4 byte thấp của ô đích
+    if (op == OP_MOV8 || op == OP_LDC8 || op == OP_ZERO8 || op == OP_LEA || (op >= OP_ADD8 && op <= OP_SHRU8I) || op == OP_NEG8 || op == OP_NOT8 || (op >= OP_ADDD && op <= OP_NEGD) || op == OP_MADDD || (op >= OP_ADDO8 && op <= OP_MULOU8) || op == OP_SX48 || op == OP_ZX48 || op == OP_I4D || op == OP_I8D || op == OP_U4D || op == OP_U8D || op == OP_FD || op == OP_DI8 || op == OP_CONVO || op == OP_CKFIN || op == OP_LD8 || op == OP_LDFLDA || op == OP_LDS8 || op == OP_LDE8 || op == OP_LDELEMA || op == OP_LDELEMAC || op == OP_XADD8 || op == OP_XCHG8 || op == OP_CMPXCHG8 || op == OP_SQRTD || op == OP_ABSD || op == OP_FLOORD || op == OP_CEILD) return false;
+    if (op == OP_NEWALLOC || op == OP_NEWARR || op == OP_NEWDLG || op == OP_BOX || op == OP_UNBOX || op == OP_CAST || op == OP_ISINST || op == OP_GETTYPE || op == OP_TLSADDR || op == OP_CALLIC || op == OP_CALL || op == OP_CALLV || op == OP_CALLN || op == OP_CALLC || op == OP_DLGINV || op == OP_NEWOBJ || op == OP_CALLPTR || op == OP_FINCALL || op == OP_LDFTNV || op == OP_LOCALLOC || op == OP_NEWMD || op == OP_UNBOXN || op == OP_REFANYV || op == OP_REFANYT || op == OP_DU8 || op == OP_MOV16 || op == OP_MOVV || op == OP_LD16 || op == OP_LDV || op == OP_LDEV || op == OP_LDSV || op == OP_ZERO) return false;
+    return true;
+}
 static void store_slot(Tr *t, Class *c, i32 off, Ent *v) { // ghi vào khung, đúng cỡ của kiểu
     cls_layout(c); coerce(t, v, c); flush_var(t, off, (i32)c->vsize);
     if (c->st >= S_I4 || c->st == S_VT) {
-        if (v->k == E_HOME && v->ins >= 0 && (u32)v->ins == t->n - 1 && t->n > t->blk && !(c->st == S_VT && c->vsize & 7) && !(t->code[v->ins].h == OP_NEWOBJ && t->cx->ncl)) { t->code[v->ins].d = off; return; }
+        if (v->k == E_HOME && v->ins >= 0 && (u32)v->ins == t->n - 1 && t->n > t->blk && !(c->st == S_VT && c->vsize & 7) && (c->vsize != 4 || clr_writes4(t->code[v->ins].h)) && !(t->code[v->ins].h == OP_NEWOBJ && t->cx->ncl)) { t->code[v->ins].d = off; return; }
         if (c->st == S_VT) { const i32 s = src(t, v); if (c->vsize == 8) emit(t, OP_MOV8, off, s, 0, NULL); else if (c->vsize == 16) emit(t, OP_MOV16, off, s, 0, NULL); else emit(t, OP_MOVV, off, s, (i32)c->vsize, NULL); }
         else { Ent x = *v; put(t, &x, off); }
         return;
@@ -233,7 +238,7 @@ static void binary(Tr *t, int k) {
             case B_SHL: r = w ? (i64)((u64)x << (y & 63)) : (i64)(i32)((u32)x << (y & 31)); break; case B_SHR: r = w ? x >> (y & 63) : (i32)x >> (y & 31); break; default: ok = false; }
             if (ok) { if (w) push_c8(t, r, V_I8, K.i8); else push_c4(t, (i32)r); return; }
         }
-        if (k == B_ADD || k == B_MUL || k == B_AND || k == B_OR || k == B_XOR) { Ent x = a; a = b; b = x; i32 h = a.home; a.home = b.home; b.home = h; if (a.k == E_HOME) { a.k = E_SLOT; a.off = b.home; } }
+        if ((k == B_ADD || k == B_MUL || k == B_AND || k == B_OR || k == B_XOR) && (a.imm == (i32)a.imm || b.k != E_HOME)) { Ent x = a; a = b; b = x; i32 h = a.home; a.home = b.home; b.home = h; if (a.k == E_HOME) { a.k = E_SLOT; a.off = b.home; } }
     }
     if (a.k == E_ADDR && b.k == E_C8 && k == B_ADD) { Ent *e = push_raw(t, E_ADDR, V_I8, NULL, 8); e->off = a.off + (i32)b.imm; return; }
     const bool imm = (b.k == E_C4 || b.k == E_C8) && b.imm == (i32)b.imm && !((k >= B_DIV && k <= B_REMU) && (b.imm == 0 || b.imm == -1 || (k == B_DIVU || k == B_REMU ? b.imm < 0 : false)));
