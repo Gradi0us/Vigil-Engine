@@ -26,14 +26,8 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
     private fun t(vi: String, en: String) = Look.t(vi, en)
     private fun dp(v: Int) = (v * a.resources.displayMetrics.density + .5f).toInt()
     private fun words(s: String, size: Float, color: Int = Look.TEXT, bold: Boolean = false) = TextView(a).apply { text = s; textSize = size; setTextColor(color); if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL) }
-    private fun normal(o: Engine.Opt) = o.def || o.fast && Store.fast(a)
-
-    /** Chương trình mở từ màn hình nền thừa hưởng môi trường của tiến trình này; công tắc đổi được lúc chạy thì đổi luôn ở đây. */
-    private fun apply(o: Engine.Opt? = null, on: Boolean = false) {
-        val s = Store.optString(a)
-        try { android.system.Os.setenv("VIGIL_OPT", if (s.isEmpty()) "ban.chung=1" else "$s;ban.chung=1", true) } catch (e: android.system.ErrnoException) { android.util.Log.w("Vigil", "opt", e) }
-        if (o != null && o.live) Engine.optSet(o.name, on)
-    }
+    private val controls = EngineControls(a, opts)
+    private fun apply() = controls.publish()
     private fun line(title: String, note: String, right: View?, tag: String = "", warn: Boolean = false): LinearLayout {
         val left = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
         left.addView(LinearLayout(a).apply { gravity = Gravity.CENTER_VERTICAL
@@ -71,7 +65,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         })
     }
 
-    private fun reset() { HardwareSettings.reset(a); Store.setMemory(a, null); Store.setOptics(a, 0, 100); Store.setSharpness(a, 0); Store.setFluid(a, 0); Store.setFlow(a, false); Store.setCompression(a, 0); Store.setOpt(a, "hinh.net", null); Store.setFast(a, false); for (o in opts) Store.setOpt(a, o.name, null); for (o in opts) if (o.name != "ban.chung") apply(o, o.def); again() }
+    private fun reset() { controls.reset(); again() }
 
     private var environmentSlot = 0
     private fun environment() {
@@ -127,8 +121,8 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         for (it in items) if (it.page == p) {
             val set = opts.filter { o -> o.name in it.opts }; if (set.isEmpty()) continue
             val title = t(it.vi, it.en)
-            line(title, t(it.noteVi, it.noteEn), flip(set.all { o -> Store.optChoice(a, o.name) ?: normal(o) }, title) { _, x ->
-                for (o in set) { Store.setOpt(a, o.name, if (x == normal(o)) null else x); apply(o, x) }
+            line(title, t(it.noteVi, it.noteEn), flip(set.all(controls::checked), title) { _, x ->
+                for (o in set) controls.set(o, x)
             })
         }
         if (p == Page.SPEED && (Store.memoryKeys.any { Store.memory(a, it) != 0 } || Store.fast(a) || Store.optics(a) != 0 || Store.ratio(a) != 100 || Store.sharpness(a) != 0 || Store.compression(a) != 0 || opts.any { Store.optChoice(a, it.name) != null })) line(t("Về mặc định", "Reset to default"), t("Cho mọi thiết lập của engine.", "For every engine setting."),
@@ -221,7 +215,7 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         HardwareSettings.show(a, list)
         val prefs = Store.prefs(a)
         line(t("Mức chạy", "Performance"), if (Store.fast(a)) t("Nhanh hơn, máy ấm hơn và tốn pin hơn. Không đổi hình.", "Faster, warmer, uses more battery. Same image.") else t("Cân bằng giữa tốc độ, nhiệt và pin.", "Balances speed, heat and battery."),
-            choice(listOf(t("Cân bằng", "Balanced"), t("Hiệu năng cao", "High")), if (Store.fast(a)) 1 else 0) { i -> Store.setFast(a, i == 1); for (o in opts) if (o.fast) { Store.setOpt(a, o.name, null); apply(o, normal(o)) }; apply(); again() })
+            choice(listOf(t("Cân bằng", "Balanced"), t("Hiệu năng cao", "High")), if (Store.fast(a)) 1 else 0) { i -> controls.fast(i == 1); again() })
         line("Vigil Metric", t("Gọn chỉ hiện FPS. Tắt để ngừng ghi CSV.", "Compact shows FPS only. Off stops CSV logging."), null)
         list.pills(Store.metricLabels(), Store.metricMode(a)) { i -> prefs.edit().putInt("metric", i).apply(); again() }
     }
@@ -329,5 +323,43 @@ class EnginePanel(private val a: Activity, private val list: LinearLayout, priva
         }
         line(t("Khung hình", "Picture shape"), help,
             choice(shapes, frame) { i -> prefs.edit().putInt("frame", i).apply(); again() })
+    }
+}
+
+/** Cả hai màn hình phải cập nhật môi trường cho chương trình mở sau đó. */
+internal class EngineControls(private val a: android.content.Context, val opts: List<Engine.Opt>) {
+    private fun normal(o: Engine.Opt) = o.def || o.fast && Store.fast(a)
+    fun checked(o: Engine.Opt) = Store.optChoice(a, o.name) ?: normal(o)
+    fun publish(o: Engine.Opt? = null, on: Boolean = false) {
+        val s = Store.optString(a)
+        try {
+            android.system.Os.setenv("VIGIL_OPT", if (s.isEmpty()) "ban.chung=1" else "$s;ban.chung=1", true)
+        } catch (e: android.system.ErrnoException) { android.util.Log.w("Vigil", "opt", e) }
+        if (o != null && o.live) Engine.optSet(o.name, on)
+    }
+    fun set(o: Engine.Opt, on: Boolean) {
+        Store.setOpt(a, o.name, on.takeUnless { it == normal(o) })
+        publish(o, on)
+    }
+    fun fast(on: Boolean) {
+        Store.setFast(a, on)
+        for (o in opts) if (o.fast) {
+            Store.setOpt(a, o.name, null)
+            publish(o, normal(o))
+        }
+        publish()
+    }
+    fun reset() {
+        HardwareSettings.reset(a)
+        Store.setMemory(a, null)
+        Store.setOptics(a, 0, 100)
+        Store.setSharpness(a, 0)
+        Store.setFluid(a, 0)
+        Store.setFlow(a, false)
+        Store.setCompression(a, 0)
+        Store.setOpt(a, "hinh.net", null)
+        Store.setFast(a, false)
+        for (o in opts) Store.setOpt(a, o.name, null)
+        for (o in opts) if (o.name != "ban.chung") publish(o, o.def)
     }
 }
