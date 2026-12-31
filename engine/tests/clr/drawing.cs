@@ -24,6 +24,11 @@ static class T {
         // đường
         using (var p = new GraphicsPath()) { p.AddRectangle(new Rectangle(1, 1, 0, 0)); Console.Write("chữ nhật rỗng: " + p.PointCount); p.AddRectangle(new Rectangle(10, 10, 20, 20)); Console.WriteLine(" " + p.PointCount + " " + p.IsVisible(9.4f, 9.4f) + p.IsVisible(9.5f, 9.5f) + p.IsVisible(29.5f, 29.4f)); }
         using (var p = new GraphicsPath()) { p.AddLine(0, 1, 2, 3); p.SetMarkers(); p.CloseFigure(); p.AddBezier(5, 6, 7, 8, 9, 10, 11, 12); p.CloseFigure(); p.Reverse(); Console.WriteLine("đảo: " + string.Join(" ", p.PathTypes)); }
+        using (var p = new GraphicsPath()) { p.AddLine(10, 1, 14, 1); Console.WriteLine("viền: " + p.IsOutlineVisible(13.4f, 1, Pens.Red) + p.IsOutlineVisible(13.5f, 1, Pens.Red)); }
+        using (var p = new GraphicsPath()) { p.AddRectangle(new Rectangle(-4194304, -4194304, 8388608, 8388608)); using (var b = new Bitmap(4, 4)) using (var g = Graphics.FromImage(b)) Console.WriteLine("vùng từ chữ nhật cực đại: " + new Region(p).IsInfinite(g)); }
+        using (var p = new GraphicsPath()) { p.AddString("mo", FontFamily.GenericSansSerif, 0, 10, new Point(20, 20), StringFormat.GenericDefault); p.AddLine(10, 10, 20, 20); int marks = 0; foreach (var t in p.PathTypes) if ((t & 0x20) != 0) marks++; var y = p.PathTypes; Console.WriteLine("chuỗi: " + marks + " dấu, " + (y[y.Length - 3] & 0xe0) + " " + y[y.Length - 2] + " " + y[y.Length - 1]); }
+        using (var b = new Bitmap(3, 3, PixelFormat.Format64bppPArgb)) Console.WriteLine(b.PixelFormat);
+        using (var b = new Bitmap(20, 20)) using (var g = Graphics.FromImage(b)) { g.DrawCurve(Pens.Black, new[] { new Point(0, 0), new Point(15, 5), new Point(5, 15) }, float.MaxValue); Console.WriteLine("độ căng tràn: " + b.GetPixel(0, 0).A + b.GetPixel(15, 5).A); }
         // bút nét đứt
         using (var p = new Pen(Color.Red)) { p.DashStyle = DashStyle.DashDot; p.DashStyle = DashStyle.Custom; Console.WriteLine("nét: " + string.Join(" ", p.DashPattern)); }
         // vùng cắt dưới phép xoay và khung chứa

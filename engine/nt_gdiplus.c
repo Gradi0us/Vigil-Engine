@@ -55,7 +55,7 @@ typedef struct Img {
     u64 meta; bool wmf, placed; Rect bounds; struct Rec *rec; struct Gfx *gfx; // metafile; rec: đang ghi
 } Img;
 enum { TAG_IMG = 0x494d4731 };
-enum { F1IDX = 0x30101, F4IDX = 0x30402, F8IDX = 0x30803, F16GRAY = 0x101004, F16_555 = 0x21005, F16_565 = 0x21006, F16_1555 = 0x61007, F24RGB = 0x21808, F32RGB = 0x22009, F32ARGB = 0x26200a, F32PARGB = 0xe200b, F48RGB = 0x10300c, F64ARGB = 0x34400d, F64PARGB = 0x1a400e };
+enum { F1IDX = 0x30101, F4IDX = 0x30402, F8IDX = 0x30803, F16GRAY = 0x101004, F16_555 = 0x21005, F16_565 = 0x21006, F16_1555 = 0x61007, F24RGB = 0x21808, F32RGB = 0x22009, F32ARGB = 0x26200a, F32PARGB = 0xe200b, F48RGB = 0x10300c, F64ARGB = 0x34400d, F64PARGB = 0x1c400e };
 typedef struct { bool on; int n; float *pos, *fac; u32 *col; } Blend; // col khác NULL: màu đặt sẵn
 typedef struct Brush {
     int kind; u32 color; int hatch; u32 fore, back;
@@ -146,6 +146,8 @@ static void prop_set(Img *m, u32 id, u16 type, const void *d, u32 len) {
 }
 static void img_take(Img *m, ImgRaw *r) { // ImgRaw -> Img; ảnh chỉ số giữ nguyên chỉ số
     m->w = r->w; m->h = r->h; m->own = true;
+    bool deep = r->kind == IMG_PNG && r->idx && r->bpp == 2; for (int i = 0; !deep && r->kind == IMG_PNG && r->idx && i < r->ncol; i++) deep = r->pal[i] >> 24 != 255; // PNG 2 bit hoặc bảng màu có chỗ trong suốt: GDI+ đưa thẳng lên 32 bit
+    if (deep) free(r->idx), r->idx = NULL, r->ncol = 0, r->alpha = true;
     if (r->idx && r->ncol && !(r->kind == IMG_GIF && r->frames > 1)) { m->fmt = r->bpp == 1 ? F1IDX : r->bpp == 4 ? F4IDX : F8IDX; m->npal = r->bpp == 1 ? 2 : r->bpp == 4 ? 16 : r->ncol; memcpy(m->pal, r->pal, sizeof m->pal); if (r->alpha) m->palflags = 1; }
     else m->fmt = r->kind == IMG_JPEG && r->ncol ? F8IDX : r->alpha || r->kind == IMG_GIF ? F32ARGB : r->kind == IMG_BMP && r->bpp == 32 ? F32RGB : r->kind == IMG_BMP && r->bpp == 16 ? F16_555 : F24RGB;
     if (r->kind == IMG_ICO && r->ncol) m->npal = r->ncol, memcpy(m->pal, r->pal, sizeof m->pal); // điểm ảnh đã là 32 bit nhưng bảng màu gốc vẫn hỏi được
@@ -543,6 +545,7 @@ static void thin_run(Mask *m, V2 a, V2 b, bool last) { // DDA một điểm, có
 }
 static u64 draw_path(Gfx *g, const Pen *p, const Path *path) {
     if (!path->n) return Ok;
+    for (int i = 0; i < path->n; i++) if (!(fabsf(path->p[i].x) < 1e9f && fabsf(path->p[i].y) < 1e9f)) return Ok; // GDI+ không vẽ gì khi toạ độ tràn (ví dụ độ căng vô lí)
     const Mat m = device_mid(g); const double w = pen_width(g, p, &m), px = w * m_size(&m); Poly q = { 0 }; u64 r = Ok;
     if (!smooth(g) && px < 1.5) { // nét một điểm ảnh, không khử răng cưa
         stroke_path(path, p, &m, w, &q, true); double b[4]; Mask k = { { 0, 0, 0, 0 }, NULL };
@@ -678,7 +681,7 @@ G(AddPathPath) { NEED(arg(c, 0), arg(c, 1)); path_append(PATH(0), PATH(1), U32(2
 static void poly_path(const Poly *q, Path *p) { p->n = 0; p->fresh = true; for (int i = 0, from = 0; i < q->rings; from = q->end[i++]) { p->fresh = true; for (int j = from; j < q->end[i]; j++) path_pt(p, q->p[j].x, q->p[j].y, 1); if (q->shut[i]) path_close(p); } }
 G(FlattenPath) { NEED(arg(c, 0)); Poly q = { 0 }; flatten(PATH(0), arg(c, 1) ? MAT(1) : &ident, MAX(R(2), .01), &q); poly_path(&q, PATH(0)); poly_free(&q); return Ok; }
 G(WindingModeOutline) { NEED(arg(c, 0)); Poly q = { 0 }; flatten(PATH(0), arg(c, 1) ? MAT(1) : &ident, MAX(R(2), .01), &q); poly_path(&q, PATH(0)); poly_free(&q); return Ok; }
-G(WidenPath) { NEED(arg(c, 0), arg(c, 1)); Poly q = { 0 }; if (PATH(0)->n < 2) return NoMemory; stroke_path(PATH(0), P(Pen, 1), arg(c, 2) ? MAT(2) : &ident, P(Pen, 1)->width, &q, false); poly_path(&q, PATH(0)); PATH(0)->fill = 1; poly_free(&q); return Ok; }
+G(WidenPath) { NEED(arg(c, 0), arg(c, 1)); Poly q = { 0 }; if (PATH(0)->n < 2) return NoMemory; stroke_path(PATH(0), P(Pen, 1), arg(c, 2) ? MAT(2) : &ident, MAX(P(Pen, 1)->width, 1), &q, false); poly_path(&q, PATH(0)); /* bút mảnh hơn 1 được tính là 1 */ PATH(0)->fill = 1; poly_free(&q); return Ok; }
 G(TransformPath) { NEED(arg(c, 0)); if (!arg(c, 1)) return Ok; Path *p = PATH(0); for (int i = 0; i < p->n; i++) { const V2 v = at(MAT(1), p->p[i].x, p->p[i].y); p->p[i] = (PF){ (float)v.x, (float)v.y }; } return Ok; }
 G(WarpPath) { // (đường, ma trận, điểm đích, số, x, y, w, h, kiểu, độ phẳng): 4 điểm là phối cảnh hoặc song tuyến, 3 điểm là hình bình hành
     NEED(arg(c, 0), arg(c, 2)); Path *p = PATH(0); const PF *d = P(PF, 2); const int n = I32(3); const double x = R(4), y = R(5), w = R(6), h = R(7); if (n < 1 || w == 0 || h == 0) return BadParam; if (n < 3) { const int f = p->fill; path_wipe(p); p->fill = f; return Ok; } if (n > 4) return BadParam;
@@ -697,7 +700,10 @@ static bool poly_has(const Poly *q, bool winding, double x, double y) { int w = 
 GI(IsVisiblePathPoint) { // như GDI+: đưa cả đường lẫn điểm sang toạ độ thiết bị, làm tròn tới điểm ảnh rồi mới xét
     NEED(arg(c, 0), arg(c, 4)); const Mat m = arg(c, 3) ? device(P(Gfx, 3)) : ident; const V2 v = at(&m, V(1), V(2)); Rgn g = { 0 }; path_rgn(PATH(0), &m, &g); *P(i32, 4) = rgn_hit(&g, floor(v.x + .5), floor(v.y + .5)); rgn_free(&g); return Ok;
 }
-GI(IsOutlineVisiblePathPoint) { NEED(arg(c, 0), arg(c, 3), arg(c, 5)); Poly q = { 0 }; stroke_path(PATH(0), P(Pen, 3), &ident, MAX(P(Pen, 3)->width, 1), &q, false); *P(i32, 5) = poly_has(&q, true, V(1), V(2)); poly_free(&q); return Ok; }
+GI(IsOutlineVisiblePathPoint) { // cũng xét theo điểm ảnh của thiết bị, tâm điểm ảnh ở toạ độ nguyên như khi vẽ
+    NEED(arg(c, 0), arg(c, 3), arg(c, 5)); const Mat m = arg(c, 4) ? device(P(Gfx, 4)) : ident, mid = mul(m, m_move(.5, .5)); const V2 v = at(&m, V(1), V(2)); Poly q = { 0 }; stroke_path(PATH(0), P(Pen, 3), &mid, MAX(P(Pen, 3)->width, 1), &q, false);
+    *P(i32, 5) = poly_has(&q, true, floor(v.x + .5) + .5, floor(v.y + .5) + .5); poly_free(&q); return Ok;
+}
 typedef struct { Path *p; int sub, mark, type; } Iter;
 #define ITER P(Iter, 0)
 G(CreatePathIter) { NEED(arg(c, 0)); Iter *i = zalloc(sizeof *i); if (!i) return NoMemory; i->p = arg(c, 1) ? path_dup(PATH(1)) : path_new(0); *P(Iter *, 0) = i; return Ok; }
@@ -855,7 +861,10 @@ G(GetCustomLineCapStrokeCaps) { NEED(arg(c, 0), arg(c, 1), arg(c, 2)); *P(i32, 1
 #define REG(i) P(Region, i)
 static u64 region_out(Node *n, Region **o) { Region *r = n ? malloc(sizeof *r) : NULL; if (!r) { node_free(n); return NoMemory; } r->n = n; *o = r; return Ok; }
 static Node *rect_node(RF r) { Node *n = node_new(2); if (n) { if (r.w < 0) r.x += r.w, r.w = -r.w; if (r.h < 0) r.y += r.h, r.h = -r.h; n->r = r; } return n; }
-static Node *path_node(const Path *p) { Node *n = node_new(3); if (n) n->path = path_dup(p); return n; }
+static Node *path_node(const Path *p) { // đường chỉ là một chữ nhật thẳng thì giữ dạng chữ nhật: nhanh, đúng số lẻ, và nhận ra được cả mặt phẳng
+    const int k = p->n == 5 && p->p[0].x == p->p[4].x && p->p[0].y == p->p[4].y ? 4 : p->n; bool box = k == 4; for (int i = 0; box && i < p->n; i++) { const PF a = p->p[i], b = p->p[(i + 1) % k]; box = (p->t[i] & 7) == (i ? 1 : 0) && (i >= k || (((i & 1) == (p->p[0].x == p->p[1].x)) ? a.y == b.y : a.x == b.x)); }
+    if (box) { const PF a = p->p[0], b = p->p[2]; return rect_node((RF){ a.x, a.y, b.x - a.x, b.y - a.y }); }
+    Node *n = node_new(3); if (n) n->path = path_dup(p); return n; }
 G(CreateRegion) { NEED(arg(c, 0)); return region_out(node_new(0), P(Region *, 0)); }
 GI(CreateRegionRect) { NEED(arg(c, 0), arg(c, 1)); return region_out(rect_node(rect_at(arg(c, 0), 0, ints)), P(Region *, 1)); }
 G(CreateRegionPath) { NEED(arg(c, 0), arg(c, 1)); return region_out(path_node(PATH(0)), P(Region *, 1)); }
@@ -1058,7 +1067,9 @@ G(DrawCachedBitmap) { IMG_; const Mat was = GR->s.world; const V2 v = { I32(2) +
 static u8 *file_all(const u16 *name, u64 *n) { char w[4096], h[4096]; struct stat st; w2a(name, -1, w, sizeof w); if (!path_host(w, h, sizeof h)) return NULL; const int fd = open(h, O_RDONLY | O_CLOEXEC); if (fd < 0) return NULL; u8 *b = NULL; if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size < 1 << 30 && (b = malloc((size_t)st.st_size + 1))) { u64 k = 0; ssize_t r; while (k < (u64)st.st_size && (r = read(fd, b + k, (size_t)st.st_size - k)) > 0) k += (u64)r; *n = k; } close(fd); return b; }
 static u8 *stream_all(void *s, u64 *n) { u8 *b = NULL; u64 at_ = 0, cap = 0; const u64 seek[3] = { 0, 0, 0 }; com_call(s, 5, 3, seek); for (;;) { if (at_ + 65536 > cap) { cap = cap * 2 + 65536 * 2; u8 *p = realloc(b, cap); if (!p) break; b = p; } u32 got = 0; const u64 a[3] = { (u64)b + at_, 65536, (u64)&got }; const u32 e = com_call(s, 3, 3, a); at_ += got; if ((e && e != 1) || !got || at_ > 1u << 30) break; } *n = at_; return b; }
 static u64 load_file(const u16 *name, Img **o) { if (!name || !o) return BadParam; u64 n = 0; u8 *b = file_all(name, &n); if (!b) return NoFile; const u64 r = img_load(b, n, o); free(b); return r; }
-static u64 load_stream(void *s, Img **o) { if (!s || !o) return BadParam; u64 n = 0; u8 *b = stream_all(s, &n); if (!b) return NoMemory; const u64 r = img_load(b, n, o); free(b); return r == UnknownFormat ? BadParam : r; }
+static u64 load_stream(void *s, Img **o) { // ảnh đọc từ đầu luồng, riêng metafile đọc từ chỗ luồng đang đứng
+    if (!s || !o) return BadParam; i64 here = 0; const u64 ask[3] = { 0, 1, (u64)&here }; if (com_call(s, 5, 3, ask)) here = 0; u64 n = 0; u8 *b = stream_all(s, &n); if (b && here > 0 && (u64)here < n && !img_kind(b, n)) { memmove(b, b + here, n - (u64)here); n -= (u64)here; }
+    if (!b) return NoMemory; const u64 r = img_load(b, n, o); free(b); return r == UnknownFormat ? BadParam : r; }
 G(LoadImageFromFile) { const u64 r = load_file(P(u16, 0), P(Img *, 1)); return r == UnknownFormat ? NoMemory : r; } // GDI+ báo OutOfMemory cho tệp không phải ảnh
 #define g_LoadImageFromFileICM g_LoadImageFromFile
 #define g_LoadImageFromStreamICM g_LoadImageFromStream
@@ -1331,7 +1342,7 @@ static Mat text_frame(const Text *t) { return t->vert ? (Mat){ { 0, 1, -1, 0, t-
 static void text_path(const Text *t, int style, Path *p) {
     const Mat o = text_frame(t);
     for (int i = 0; i < t->lines; i++) { const Line *l = &t->l[i]; const double y = t->top + i * t->height + t->ascent; int run = -1;
-        for (int j = l->from; j <= l->to; j++) { const Cell *k = &t->k[j]; const bool un = j < l->to && k->under; if (j < l->to && k->ch > 32) { const Mat m = mul(m_move(l->x + k->x, y), o); glyph_add(p, &t->f, style, k->ch, false, t->em, &m); } if (un && run < 0) run = j; if (!un && run >= 0) { const double a = l->x + t->k[run].x, b = l->x + t->k[j - 1].x + t->k[j - 1].adv, h = t->em * .05, v = y + t->em * .09; const V2 q[4] = { at(&o, a, v), at(&o, b, v), at(&o, b, v + h), at(&o, a, v + h) }; p->fresh = true; for (int z = 0; z < 4; z++) path_pt(p, q[z].x, q[z].y, 1); path_close(p); run = -1; } }
+        for (int j = l->from; j <= l->to; j++) { const Cell *k = &t->k[j]; const bool un = j < l->to && k->under; if (j < l->to && k->ch > 32) { const Mat m = mul(m_move(l->x + k->x, y), o); const int was = p->n; glyph_add(p, &t->f, style, k->ch, false, t->em, &m); if (p->n > was) p->t[p->n - 1] |= 0x20; /* hết mỗi chữ có một dấu */ } if (un && run < 0) run = j; if (!un && run >= 0) { const double a = l->x + t->k[run].x, b = l->x + t->k[j - 1].x + t->k[j - 1].adv, h = t->em * .05, v = y + t->em * .09; const V2 q[4] = { at(&o, a, v), at(&o, b, v), at(&o, b, v + h), at(&o, a, v + h) }; p->fresh = true; for (int z = 0; z < 4; z++) path_pt(p, q[z].x, q[z].y, 1); path_close(p); run = -1; } }
         if (style & 8 && l->w > 0) { const double h = t->em * .05, v = y - t->em * .27; const V2 q[4] = { at(&o, l->x, v), at(&o, l->x + l->w, v), at(&o, l->x + l->w, v + h), at(&o, l->x, v + h) }; p->fresh = true; for (int z = 0; z < 4; z++) path_pt(p, q[z].x, q[z].y, 1); path_close(p); }
     }
 }
@@ -1354,7 +1365,7 @@ G(MeasureCharacterRanges) {
     for (int i = 0; i < s->nrange; i++) { Region *q = P(Region *, 7)[i]; if (!q) continue; Path *p = path_new(1); if (!p) break; const int a = s->range[i][0], b = a + s->range[i][1]; for (int l = 0; l < t.lines; l++) { double x0 = 1e9, x1 = -1e9; for (int j = t.l[l].from; j < t.l[l].to; j++) if (t.k[j].src >= a && t.k[j].src < b) x0 = MIN(x0, t.k[j].x), x1 = MAX(x1, t.k[j].x + t.k[j].adv); if (x1 > x0) path_rect(p, t.l[l].x + x0, t.top + l * t.height, x1 - x0, t.height); } node_free(q->n); if (!p->n) { q->n = node_new(1); path_free(p); continue; } if (p->n == 4 && !t.vert) { q->n = rect_node((RF){ p->p[0].x, p->p[0].y, p->p[1].x - p->p[0].x, p->p[2].y - p->p[1].y }); path_free(p); } else if ((q->n = node_new(3))) q->n->path = p; node_map(q->n, &o); }
     text_free(&t); return Ok;
 }
-GI(AddPathString) { NEED(arg(c, 0), arg(c, 1), arg(c, 3), arg(c, 6)); Text t; const u64 r = text_lay(NULL, P(u16, 1), I32(2), FAM(3)->name, I32(4), R(5), rect_at(arg(c, 6), 0, ints), P(Format, 7), &t); if (r) return r; Path p = { .fresh = true }; text_path(&t, I32(4), &p); PATH(0)->fresh = true; path_append(PATH(0), &p, false); free(p.p); free(p.t); text_free(&t); return Ok; }
+GI(AddPathString) { NEED(arg(c, 0), arg(c, 1), arg(c, 3), arg(c, 6)); Text t; const u64 r = text_lay(NULL, P(u16, 1), I32(2), FAM(3)->name, I32(4), R(5), rect_at(arg(c, 6), 0, ints), P(Format, 7), &t); if (r) return r; Path p = { .fresh = true }; text_path(&t, I32(4), &p); PATH(0)->fresh = true; path_append(PATH(0), &p, false); if (p.n) PATH(0)->fresh = false; /* nét thêm sau chuỗi nối tiếp luôn, dù chữ cuối đã khép */ free(p.p); free(p.t); text_free(&t); return Ok; }
 static u64 driver_text(Gfx *g, const u16 *s, int n, const GFont *f, const PF *at_, u32 flags, const Mat *m, const Brush *b, RF *o) { // cờ: 1 mã chữ (không thì là số hình), 2 dọc, 4 tính tiếp từ điểm đầu
     if (n < 0) n = (int)wlen(s); Face k; if (!face_of(f->name, f->style, &k)) return NoFamily; const double em = em_world(g, f); Path p = { .fresh = true, .fill = 1 }; double x = 0, x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
     for (int i = 0; i < n; i++) { double adv; gfont_glyph(k.face, s[i], !(flags & 1), NULL, &adv, NULL); const PF q = flags & 4 ? (PF){ at_[0].x + (float)x, at_[0].y } : at_[i]; const Mat a = mul(m_move(q.x, q.y), m ? *m : ident); if (b) glyph_add(&p, &k, f->style, s[i], !(flags & 1), em, &a); const V2 v[2] = { at(&a, 0, -em * k.asc / k.upem), at(&a, adv * em, em * k.desc / k.upem) }; for (int j = 0; j < 2; j++) x0 = MIN(x0, v[j].x), y0 = MIN(y0, v[j].y), x1 = MAX(x1, v[j].x), y1 = MAX(y1, v[j].y); x += adv * em; }

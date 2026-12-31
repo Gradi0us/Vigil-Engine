@@ -18,6 +18,11 @@ nguồn tính bằng inch: NotImplementedException
 ma trận xám thiếu: ArgumentException
 chữ nhật rỗng: 0 4 FalseTrueFalse
 đảo: 0 3 3 163 0 129
+viền: TrueFalse
+vùng từ chữ nhật cực đại: True
+chuỗi: 2 dấu, 160 1 1
+Format64bppPArgb
+độ căng tràn: 00
 nét: 3 1 1 1
 cắt xoay: 0 -8 8 8 | 0 -8 8 8
 khung: True True 0 0 0 8 8
