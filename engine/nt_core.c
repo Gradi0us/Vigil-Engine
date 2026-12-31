@@ -4173,7 +4173,8 @@ F(SetConsoleWindowInfo) { return con_tty(c, arg(c, 0)) >= 0; }
 F(SetConsoleActiveScreenBuffer) { return con_tty(c, arg(c, 0)) >= 0; }
 F(GetCurrentConsoleFontEx) { return fail(c, E_HANDLE); }
 F(SetCurrentConsoleFontEx) { return 1; }
-AW(OutputDebugString) { STR(p, 0); if (trace_api && p) fprintf(stderr, "[debug] %s%s", p, *p && p[strlen(p) - 1] == '\n' ? "" : "\n"); return 0; }
+void seh_debug_print(Cpu *c, const void *text, bool wide); // nt_seh.c
+AW(OutputDebugString) { seh_debug_print(c, P(void, 0), w); STR(p, 0); if (trace_api && p) fprintf(stderr, "[debug] %s%s", p, *p && p[strlen(p) - 1] == '\n' ? "" : "\n"); return 0; }
 
 // ======== lịch và giờ ========
 

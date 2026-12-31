@@ -38,8 +38,8 @@ static __attribute__((noinline)) u8 *mid3(const K *k, int s, u8 *a, u8 *b, u8 *c
     return cmp(k, s, a, c) <= 0 ? a : cmp(k, s, b, c) <= 0 ? c : b;
 }
 
-// Quicksort tại chỗ: hàm so sánh có thể nhảy ra ngoài bất cứ lúc nào nên không được cấp vùng nhớ tạm.
-static __attribute__((noinline)) void sort(u8 *base, size n, const K *k, int s) {
+// Quicksort chọn chốt kỹ, có trần n log n, cho đầu vào mà cách của Windows chia rất lệch. Tại chỗ: hàm so sánh có thể nhảy ra ngoài bất cứ lúc nào nên không được cấp vùng nhớ tạm.
+static __attribute__((noinline)) void steady(u8 *base, size n, const K *k, int s) {
     const size w = k->w;
     struct { u8 *at; size n; int depth; } todo[64], *top = todo;
     int depth = 0;
@@ -80,6 +80,56 @@ static __attribute__((noinline)) void sort(u8 *base, size n, const K *k, int s) 
             for (u8 *q = p; q > base && cmp(k, s, q - w, q) > 0; q -= w) swap(q - w, q, w);
         if (top == todo) return;
         top--; base = top->at; n = top->n; depth = top->depth;
+    }
+}
+// Đúng dãy so sánh và đổi chỗ của CRT Windows: sort không ổn định, nên thứ tự các phần tử bằng nhau là thứ game thấy được (replay, sinh màn chơi
+// theo hạt giống). Đoạn tới 8 phần tử thì chọn phần tử lớn nhất đưa về cuối; dài hơn thì chia theo trung vị của đầu, giữa, cuối.
+// Khác Windows một chỗ: hai lần chia liên tiếp đều lệch hẳn (dãy hình chuông...) thì sang steady(), ở đó bản của Windows chậm gấp đôi trở lên.
+// Hàm so sánh có thể nhảy ra ngoài bất cứ lúc nào nên không được cấp vùng nhớ tạm.
+static __attribute__((noinline)) void sort(u8 *base, size n, const K *k, int s) {
+    const size w = k->w;
+    struct { u8 *lo, *hi; int bad; } todo[64], *top = todo;
+    int bad = 0;
+    if (n < 2) return;
+    u8 *lo = base, *hi = base + (n - 1) * w;
+    for (;;) {
+        size count = (size)(hi - lo) / w + 1;
+        if (count <= 8) {
+            for (; hi > lo; hi -= w) {
+                u8 *most = lo;
+                for (u8 *p = lo + w; p <= hi; p += w) if (cmp(k, s, p, most) > 0) most = p;
+                if (most != hi) swap(most, hi, w);
+            }
+        } else if (bad >= 2) steady(lo, count, k, s);
+        else {
+            u8 *mid = lo + (count / 2) * w, *i = lo, *j = hi;
+            if (cmp(k, s, lo, mid) > 0) swap(lo, mid, w);
+            if (cmp(k, s, lo, hi) > 0) swap(lo, hi, w);
+            if (cmp(k, s, mid, hi) > 0) swap(mid, hi, w);
+            for (;;) {
+                if (mid > i) do i += w; while (i < mid && cmp(k, s, i, mid) <= 0);
+                if (mid <= i) do i += w; while (i <= hi && cmp(k, s, i, mid) <= 0);
+                do j -= w; while (j > mid && cmp(k, s, j, mid) > 0);
+                if (j < i) break;
+                if (i != j) swap(i, j, w);
+                if (mid == j) mid = i;                  // chốt vừa bị dời
+            }
+            j += w;
+            if (mid < j) do j -= w; while (j > mid && !cmp(k, s, j, mid));
+            if (mid >= j) do j -= w; while (j > lo && !cmp(k, s, j, mid));
+            size left = (size)(j - lo) / w, right = i < hi ? (size)(hi - i) / w : 0;
+            bad = count >= 256 && (left < right ? left : right) < count / 64 ? bad + 1 : 0;
+            // cất phần lớn, làm phần nhỏ trước: chồng không quá log2(n)
+            if (j - lo >= hi - i) {
+                if (lo < j) { top->lo = lo; top->hi = j; top->bad = bad; top++; }
+                if (i < hi) { lo = i; continue; }
+            } else {
+                if (i < hi) { top->lo = i; top->hi = hi; top->bad = bad; top++; }
+                if (lo < j) { hi = j; continue; }
+            }
+        }
+        if (top == todo) return;
+        top--; lo = top->lo; hi = top->hi; bad = top->bad;
     }
 }
 EXPORT void khach_qsort(void *base, size n, size w, void *fn) { if (base && w && fn) { K k = { w, fn, 0 }; sort(base, n, &k, 0); } }

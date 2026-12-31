@@ -1956,6 +1956,8 @@ static bool system_op(const Insn *i) {
         return true;
     case O_POPF:
         if (sz != (int)WORD) return false;
+        nat = N_NONE; canon = true;
+        w(0xb9400000 | (u32)G(RSP) << 5 | 1); slow(tbz(true, 1, 8));      // bật cờ TF: execute() chạy lệnh kế rồi báo bẫy
         pop(0);
         if (LO) {
             ubfx(1, 0, 6, 2); bf(A_UBFM, 4, RNZ, 1, 2, 1); bfi(4, RNZ, 0, 29, 1); ubfx(1, 0, 11, 1); bfi(4, RNZ, 1, 28, 1);
@@ -1964,6 +1966,7 @@ static bool system_op(const Insn *i) {
         nat = N_NONE; canon = true;
         ubfx(1, 0, 10, 1); cpu_st(2, 1, offsetof(Cpu, df));
         ubfx(1, 0, 18, 1); ubfx(3, 0, 21, 1); bfi(4, 1, 3, 1, 1); cpu_st(2, 1, offsetof(Cpu, ef_id));
+        slow_done(from);
         return true;
     }
     return false;

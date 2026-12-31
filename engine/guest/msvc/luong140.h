@@ -85,9 +85,9 @@ _Pad::_Pad() : _Started(false) { _Cnd_init(&_Cond); _Mtx_init(&_Mtx, 1); _Mtx_lo
 // ======== exception_ptr ========
 struct ExRec { ulong code, flags; void *next, *addr; ulong n; usize info[15]; };
 struct Kept { long refs; ExRec rec; }; struct Eptr { Kept *k; void *pad; };
-struct Cxx { usize obj; const int *ti; const u8 *base; bool ok; Cxx(const ExRec *r) { ok = r->code == 0xE06D7363 && r->n >= (sizeof(void *) == 8 ? 4u : 3u) && r->info[0] >= 0x19930520 && r->info[0] <= 0x19930522 && r->info[2]; obj = r->info[1]; ti = (const int *)r->info[2]; base = sizeof(void *) == 8 ? (const u8 *)r->info[3] : 0; }
+struct Cxx { usize obj; const int *ti; usize base; bool ok; Cxx(const ExRec *r) { ok = r->code == 0xE06D7363 && r->n >= (sizeof(void *) == 8 ? 4u : 3u) && r->info[0] >= 0x19930520 && r->info[0] <= 0x19930522 && r->info[2]; obj = r->info[1]; ti = (const int *)r->info[2]; base = sizeof(void *) == 8 ? r->info[3] : 0; } // số nguyên: ở x86 gốc là 0, cộng vào con trỏ rỗng thì trình dịch coi là không thể xảy ra
     const int *type() const { const int *a = (const int *)(base + (u32)ti[3]); return (const int *)(base + (u32)a[1]); } usize size() const { return (usize)type()[5]; }
-    void copy(void *to, const void *from) const { const int *t = type(); if (t[0] & 1 || !t[6]) { memcpy(to, from, size()); return; } const u8 *f = base + (u32)t[6]; const char *src = (const char *)from; 
+    void copy(void *to, const void *from) const { const int *t = type(); if (t[0] & 1 || !t[6]) { memcpy(to, from, size()); return; } usize f = base + (u32)t[6]; const char *src = (const char *)from; 
 #ifdef _WIN64
         if (t[0] & 4) ((void (*)(void *, const void *, int))f)(to, src, 1); else ((void (*)(void *, const void *))f)(to, src);
 #else

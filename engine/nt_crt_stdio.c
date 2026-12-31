@@ -18,7 +18,13 @@ int *crt_err(void);                                   // errno kiểu Windows c�
 void crt_fail(void);                                  // chép errno của máy sang errno Windows
 void crt_fail_win(u32 e);                             // chép mã lỗi Windows sang errno
 void crt_invalid(Cpu *c, int e);                      // tham số sai: đặt errno, gọi handler nếu chương trình có đặt
+char crt_locale_point(const void *locale);           // nt_crt.c: dấu thập phân của một _locale_t, NULL là của chương trình
+static __thread char point_l;                        // dấu riêng của lời gọi printf, scanf có kèm _locale_t
+#define POINT (point_l ? point_l : crt_point)
+extern char crt_point;                               // nt_crt.c
 extern bool crt_ucrt;                                 // chương trình dùng ucrt, không phải msvcrt
+extern u64 msvcrt_low, msvcrt_size, ucrt_low, ucrt_size;                  // pe.c
+#define UCRT (self->cpu.rip - msvcrt_low < msvcrt_size ? false : crt_ucrt || self->cpu.rip - ucrt_low < ucrt_size) // xem nt_crt.c
 extern int crt_fmode, crt_umask;
 size_t crt_narrow(const u16 *s, size_t n, char *out, size_t cap, bool strict); // SIZE_MAX khi strict mà không đổi được
 size_t crt_widen(const char *s, size_t n, u16 *out, size_t cap, bool strict);
@@ -348,7 +354,7 @@ FN(_eof) {
     Fd *d = fd_get(I32(0));
     if (!d) return NEG;
     i64 at_ = fd_tell(d);
-    return at_ < 0 ? NEG : at_ >= fd_size(d);
+    return at_ < 0 ? NEG : UCRT ? at_ == fd_size(d) : at_ >= fd_size(d); // ucrt: con trỏ nằm quá cuối tệp thì không phải là "ở cuối"
 }
 FN(_setmode) {
     Fd *d = fd_get(I32(0)); int m = I32(1);
@@ -1286,7 +1292,7 @@ static size_t fmt_float(char *b, double v, char conv, int prec, bool alt, u32 op
         }
         const char *hex = upper ? "0123456789ABCDEF" : "0123456789abcdef";
         *p++ = '0'; *p++ = upper ? 'X' : 'x'; *p++ = (char)('0' + lead);
-        if (prec || alt) *p++ = '.';
+        if (prec || alt) *p++ = POINT;
         for (int i = 0; i < prec && i < 13; i++) *p++ = hex[m >> (48 - 4 * i) & 15];
         if (prec > 13) { *zat = (int)(p - b); *zn = prec - 13; }
         *p++ = upper ? 'P' : 'p'; *p++ = e < 0 ? '-' : '+';
@@ -1332,7 +1338,7 @@ static size_t fmt_float(char *b, double v, char conv, int prec, bool alt, u32 op
     int fp = MIN(prec, 1100);
     if (lower == 'e') {
         *p++ = dig(&g, 0);
-        if (prec || alt) *p++ = '.';
+        if (prec || alt) *p++ = POINT;
         for (int i = 1; i <= fp; i++) *p++ = dig(&g, i);
         if (prec > fp) { *zat = (int)(p - b); *zn = prec - fp; }
         put_exp(&p, g.n && g.d[0] != '0' ? g.e : 0, upper, three);
@@ -1340,7 +1346,7 @@ static size_t fmt_float(char *b, double v, char conv, int prec, bool alt, u32 op
     }
     if (g.e < 0 || !g.n) *p++ = '0';
     else for (int i = 0; i <= g.e; i++) *p++ = dig(&g, i);
-    if (prec || alt) *p++ = '.';
+    if (prec || alt) *p++ = POINT;
     for (int i = 1; i <= fp; i++) *p++ = g.n ? dig(&g, g.e + i) : '0';
     if (prec > fp) { *zat = (int)(p - b); *zn = prec - fp; }
     return (size_t)(p - b);
@@ -1359,10 +1365,11 @@ static void out_text(Out *o, const void *s, size_t n, bool sw, int width, int pr
     char tc[512]; u16 tw[512];
     void *heap = NULL;
     if (sw && !o->wide) {
-        size_t k = crt_narrow(s, n, NULL, 0, false);
-        while (prec >= 0 && k > (size_t)prec) { n--; k = crt_narrow(s, n, NULL, 0, false); }
+        size_t k = crt_narrow(s, n, NULL, 0, UCRT);
+        if (k == SIZE_MAX) { ERR = W_EILSEQ; o->bad = true; return; } // ký tự không có trong bảng mã của ngôn ngữ đang đặt
+        while (prec >= 0 && k > (size_t)prec) { n--; k = crt_narrow(s, n, NULL, 0, UCRT); }
         char *b = k < sizeof tc ? tc : (heap = malloc(k + 1));
-        crt_narrow(s, n, b, k + 1, false);
+        crt_narrow(s, n, b, k + 1, UCRT);
         s = b; n = k;
     } else if (!sw && o->wide) {
         size_t k = crt_widen(s, n, NULL, 0, false);
@@ -1569,23 +1576,24 @@ PRINT_NS(_snwprintf_s, true, 0, false) PRINT_NS(_vsnwprintf_s, true, 0, true) PR
 PRINT_COUNT(_scprintf, false, 0, false) PRINT_COUNT(_vscprintf, false, 0, true) PRINT_COUNT(_scprintf_l, false, 1, false) PRINT_COUNT(_vscprintf_l, false, 1, true)
 PRINT_COUNT(_scwprintf, true, 0, false) PRINT_COUNT(_vscwprintf, true, 0, true) PRINT_COUNT(_scwprintf_l, true, 1, false) PRINT_COUNT(_vscwprintf_l, true, 1, true)
 
+#define WITH_LOCALE(i, e) ({ point_l = arg(c, i) ? crt_locale_point(P(void, i)) : 0; u64 r_ = (u64)(e); point_l = 0; r_; })
 // ---- cửa vào của ucrt: (tùy chọn, ..., fmt, locale, va_list) ----
 static u32 uopt(u64 o) {
     crt_ucrt = true;
     return (o & 4 ? PF_WIDE_S : 0) | (o & 0x20 ? PF_EVEN : 0) | (o & 0x10 ? PF_EXP3 : 0) | (o & 8 ? PF_OLDINF : 0);
 }
-FN(__stdio_common_vfprintf) { return pr_file(c, P(GFile, 1), P(void, 2), P(u64, 4), uopt(arg(c, 0)), false); }
-FN(__stdio_common_vfwprintf) { return pr_file(c, P(GFile, 1), P(void, 2), P(u64, 4), uopt(arg(c, 0)), true); }
+FN(__stdio_common_vfprintf) { return WITH_LOCALE(3, pr_file(c, P(GFile, 1), P(void, 2), P(u64, 4), uopt(arg(c, 0)), false)); }
+FN(__stdio_common_vfwprintf) { return WITH_LOCALE(3, pr_file(c, P(GFile, 1), P(void, 2), P(u64, 4), uopt(arg(c, 0)), true)); }
 static u64 u_vsprintf(Cpu *c, bool w) {
     u64 o = arg(c, 0);
-    return (u64)pr_buf(P(void, 1), arg(c, 2), o & 1 ? R_OLD : o & 2 ? R_C99 : R_CUT, P(void, 3), P(u64, 5), uopt(o), w);
+    return WITH_LOCALE(4, pr_buf(P(void, 1), arg(c, 2), o & 1 ? R_OLD : o & 2 ? R_C99 : R_CUT, P(void, 3), P(u64, 5), uopt(o), w));
 }
 FN(__stdio_common_vsprintf) { return u_vsprintf(c, false); }
 FN(__stdio_common_vswprintf) { return u_vsprintf(c, true); }
-FN(__stdio_common_vsprintf_s) { u64 n = arg(c, 2); return pr_buf_s(c, P(void, 1), n, n ? n : 1, P(void, 3), P(u64, 5), uopt(arg(c, 0)), false); }
-FN(__stdio_common_vswprintf_s) { u64 n = arg(c, 2); return pr_buf_s(c, P(void, 1), n, n ? n : 1, P(void, 3), P(u64, 5), uopt(arg(c, 0)), true); }
-FN(__stdio_common_vsnprintf_s) { return pr_buf_s(c, P(void, 1), arg(c, 2), arg(c, 3), P(void, 4), P(u64, 6), uopt(arg(c, 0)), false); }
-FN(__stdio_common_vsnwprintf_s) { return pr_buf_s(c, P(void, 1), arg(c, 2), arg(c, 3), P(void, 4), P(u64, 6), uopt(arg(c, 0)), true); }
+FN(__stdio_common_vsprintf_s) { u64 n = arg(c, 2); return WITH_LOCALE(4, pr_buf_s(c, P(void, 1), n, n ? n : 1, P(void, 3), P(u64, 5), uopt(arg(c, 0)), false)); }
+FN(__stdio_common_vswprintf_s) { u64 n = arg(c, 2); return WITH_LOCALE(4, pr_buf_s(c, P(void, 1), n, n ? n : 1, P(void, 3), P(u64, 5), uopt(arg(c, 0)), true)); }
+FN(__stdio_common_vsnprintf_s) { return WITH_LOCALE(5, pr_buf_s(c, P(void, 1), arg(c, 2), arg(c, 3), P(void, 4), P(u64, 6), uopt(arg(c, 0)), false)); }
+FN(__stdio_common_vsnwprintf_s) { return WITH_LOCALE(5, pr_buf_s(c, P(void, 1), arg(c, 2), arg(c, 3), P(void, 4), P(u64, 6), uopt(arg(c, 0)), true)); }
 
 // ======================== scanf ========================
 typedef struct { bool wide, eof; const void *s; size_t pos, lim; GFile *f; i64 n; } In;
@@ -1706,7 +1714,7 @@ static u64 do_scan(Cpu *c, In *in, const void *fmt, const u64 *ap, bool w, bool 
             } else {
                 for (;;) {
                     if (ch >= '0' && ch <= '9') { nd++; TAKE(); }
-                    else if (ch == '.' && !dot && !ex) { dot = true; TAKE(); }
+                    else if (ch == (u8)POINT && !dot && !ex) { dot = true; ch = '.'; TAKE(); }
                     else if ((ch == 'x' || ch == 'X') && !hex && nd == 1 && b[n - 1] == '0') { hex = true; TAKE(); }
                     else if (hex && !ex && ch >= 0 && digit_of(ch) < 16) { nd++; TAKE(); }
                     else if (nd && !ex && ch >= 0 && (ch | 32) == (hex ? 'p' : 'e')) { ex = true; TAKE(); if (ch == '-' || ch == '+') TAKE(); }
@@ -1716,6 +1724,7 @@ static u64 do_scan(Cpu *c, In *in, const void *fmt, const u64 *ap, bool w, bool 
             }
             if (!nd) goto stop;
             b[n] = 0;
+            if (ex && UCRT && (b[n - 1] < '0' || b[n - 1] > '9')) { if (ch < 0) in->eof = true; goto stop; } // "1e" rồi hết: không phải số
             double v = strtod(b, NULL);
             if (skip) break;
             void *p = (void *)*ap++;
@@ -1757,6 +1766,7 @@ static u64 do_scan(Cpu *c, In *in, const void *fmt, const u64 *ap, bool w, bool 
                 if (k.full) break;
             }
             if (k.full) { put_at(k.p, 0, tw, 0); ERR = 12; goto stop; }
+            if (is_c && got && !UCRT) left = 0;       // msvcrt nhận cả khi thiếu ký tự
             if (is_c ? width && left > 0 : !got) { if (is_c && got) in->eof = true; goto stop; }
             if (is_c && !got) goto stop;
             if (skip) break;

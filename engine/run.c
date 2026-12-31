@@ -780,9 +780,20 @@ void jit_out(Cpu *c, bool out);
 void jit_drop(u64 at, u64 bytes);
 void jit_thread_free(Cpu *c);
 
+// Cờ TF: chạy đúng một lệnh rồi báo bẫy từng bước. Cờ không nằm trong Cpu, nên nơi đặt nó phải gọi tới đây
+static __thread bool step_pending;
+void step_after(u32 eflags);
+void step_after(u32 eflags) { step_pending = eflags >> 8 & 1; }
+_Noreturn void single_step(Cpu *c);
+void single_step(Cpu *c) { // c->rip đã ở lệnh kế
+    step(c);
+    c->trap = 0x80000004; raise(SIGILL);
+    die("bẫy từng bước mà không ai xử lý");
+}
 void run_loop(Cpu *c);
 void run_first(Cpu *c);
 void run_loop(Cpu *c) {
+    if (__builtin_expect(step_pending, 0)) { step_pending = false; single_step(c); }
     for (;;) {
         if (__builtin_expect(atomic_load(&c->poll), 0)) { c->stop &= ~2u; jit_out(c, true); thread_poll(c); jit_out(c, false); }
         if (c->stop & 1) break;
@@ -871,11 +882,13 @@ u64 guest_call(Cpu *c, u64 fn, int n, const u64 *a) {
     return v;
 }
 
+void wow_unwound(u32 sp); // nt_wow.c
 void guest_resume(Cpu *c) {
     CallFrame *f = self->frames;
     if (!f) die("guest_resume ngoài mọi lần gọi");
     while (f->prev && f->rsp <= c->r[RSP]) f = f->prev; // lần gọi bắt đầu ở dưới nơi muốn tới thì đã bị bỏ lại
     self->frames = f;
+    if (wow_on) wow_unwound((u32)c->r[RSP]);
     c->stop = 0;
     frame_jump(&f->jb, c);
 }

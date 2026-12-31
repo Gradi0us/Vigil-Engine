@@ -242,6 +242,8 @@ static void fault(Cpu *c, const Insn *i, u64 next, int sig, const char *what) {
     raise(sig);
     die("%s tại %#llx mà không ai xử lý", what, (unsigned long long)c->rip);
 }
+_Noreturn void single_step(Cpu *c);                          // run.c
+bool seh_syscall(Cpu *c, u64 next) __attribute__((weak));    // nt_seh.c
 // Lệnh lạ, lệnh đặc quyền, INT n...: báo SIGILL, c->trap là mã ngoại lệ mà Windows sẽ ném, c->rip là địa chỉ mà Windows ghi trong ngoại lệ.
 static void throw_code(Cpu *c, u64 at, u32 code) {
     c->rip = at; c->trap = code;
@@ -253,6 +255,7 @@ static void throw_code(Cpu *c, u64 at, u32 code) {
 static void trap(Cpu *c, const Insn *i, u64 next) {
     u64 at = next - i->len;
     u32 code = 0xC000001D;                                  // STATUS_ILLEGAL_INSTRUCTION
+    if (i->op == O_UD2 && (i->cond == T_SYSCALL || (i->cond == T_INT && i->imm == 0x2e)) && seh_syscall && seh_syscall(c, next)) return;
     if (i->op == O_UD2) switch (i->cond) {
     case T_PRIV: code = 0xC0000096; break;
     case T_LOCK: code = 0xC000001E; break;
@@ -261,6 +264,7 @@ static void trap(Cpu *c, const Insn *i, u64 next) {
     case T_INT:
         if (i->imm == 0x29) code = 0xC0000409;              // __fastfail: không bộ xử lý nào được gọi
         else if (i->imm == 3) code = 0x80000003, at = next - 1; // Windows trừ 1 cho lệnh CC, nên dạng CD 03 trỏ vào giữa lệnh
+        else if (i->imm == 0x2c) code = 0xC0000420;         // __int2c: khẳng định sai
         else if (i->imm == 0x2d) code = 0x80000003, at = next;
         else code = 0xC0000005;
     }
@@ -1355,7 +1359,7 @@ void execute(Cpu *c, const Insn *i, u64 next) {
         if (i->dk != K_M) wr(c, i->dk, i->d, n, a);
         break;
     case O_PUSHF: sto(c->r[RSP] - n, n, cpu_eflags(c)); c->r[RSP] -= n; break;
-    case O_POPF: cpu_set_eflags(c, (u32)ld(c->r[RSP], n)); c->r[RSP] += n; break;
+    case O_POPF: a = ld(c->r[RSP], n); cpu_set_eflags(c, (u32)a); c->r[RSP] += n; if (a & 0x100) { c->rip = next; single_step(c); return; } break; // TF
     case O_LAHF: wr(c, K_H, RAX, 1, (cpu_eflags(c) & 0xd5) | 2); break;
     case O_SAHF: { u32 ah = c->r[RAX] >> 8 & 0xff, v = c->nzcv & FV; put_flags(c, ah >> 7, ah >> 6 & 1, ah & 1, 0, !(ah >> 2 & 1)); c->nzcv |= v; break; }
     case O_JMP: c->rip = SRC(8); return;
@@ -1379,6 +1383,7 @@ void execute(Cpu *c, const Insn *i, u64 next) {
         if (cs != 0x33) { trap(c, i, next); return; }
         if (i->cond) { fl = ld(sp + 2 * n, n); c->r[RSP] = ld(sp + 3 * n, n); cpu_set_eflags(c, (u32)fl); } else c->r[RSP] = sp + 2 * n + i->imm;
         c->rip = to;
+        if (fl & 0x100) single_step(c);
         return;
     }
     case O_LAR: lar(c, i, i->sk == K_M ? ld(p, 2) : rr(c, i->sk, i->s, 2)); break;

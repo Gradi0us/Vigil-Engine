@@ -33,6 +33,8 @@ u32 wow_iob(void);
 u32 wow_iob(void) { if (!iob32) iob32 = (u32)(u64)wow_calloc(IOB, 32); return iob32; }
 typedef struct Lent { struct Lent *prev; u32 at, size; u64 real; const WowLayout *l; u8 *before; u32 n; } Lent; // bản chép ở vùng thấp của một struct nằm trong engine, sống trong lúc gọi về
 static __thread Lent *lent;
+void wow_unwound(u32 sp); // run.c
+void wow_unwound(u32 sp) { while (lent && lent->at < sp) lent = lent->prev; } // ngoại lệ, longjmp vượt qua lần gọi ngược: bản cho mượn nằm trong khung C đã bị bỏ
 
 typedef struct { u64 vtbl; u32 at, iface; } Rev; // chiều ngược lại: đối tượng do chương trình 32 bit viết, engine cầm bản này. Hàm của nó nằm ở vùng số rev_fn, không có mã thật
 enum { REVS = 1 << 14, SLOTS = 256 };
@@ -278,8 +280,9 @@ static void cs_show(u32 *p, const u32 *cell, bool leaving) { // cell: khối th�
 void wow_cs_show(u32 *p, bool leaving) { cs_show(p, (u32 *)(u64)p[0], leaving); }
 
 // ======== printf, scanf ========
+// scan: 1 là scanf, 2 là bản _s, mỗi %s %c %[ có thêm cỡ vùng đệm.
 // Đi theo chuỗi khuôn để biết mỗi tham số chiếm 4 hay 8 byte. Trả về chuỗi khuôn mới khi phải sửa (%p của 32 bit in 8 chữ số).
-static void *spread(const void *fmt, bool wide, bool scan, u32 **src, u64 *out, int *n, int max) {
+static void *spread(const void *fmt, bool wide, int scan, u32 **src, u64 *out, int *n, int max) {
     #define CH(i) (wide ? ((const u16 *)fmt)[i] : ((const u8 *)fmt)[i])
     size_t len = 0, ptrs = 0, o = 0;
     u32 *q = *src;
@@ -309,7 +312,7 @@ static void *spread(const void *fmt, bool wide, bool scan, u32 **src, u64 *out, 
         if (ch == 'p' && w) { PUT('0'); PUT('8'); PUT('X'); } else PUT(ch);
         i = j;
         if (*n >= max || skip) continue;
-        if (scan) out[(*n)++] = wow_ptr64(*q++);
+        if (scan) { out[(*n)++] = wow_ptr64(*q++); if (scan == 2 && *n < max && ch < 128 && strchr("sScC]", (int)ch)) out[(*n)++] = *q++; }
         else if (ch < 128 && strchr("eEfFgGaA", (int)ch)) { memcpy(&out[(*n)++], q, 8); q += 2; }
         else if (ch < 128 && strchr("sSnZ", (int)ch)) out[(*n)++] = wow_ptr64(*q++);
         else if (size == 8) { memcpy(&out[(*n)++], q, 8); q += 2; }
@@ -324,6 +327,7 @@ static void *spread(const void *fmt, bool wide, bool scan, u32 **src, u64 *out, 
 
 // ======== cửa API ========
 typedef struct { const char *name, *sig, *dll; ApiFn fn; const WowSpecial *special; u16 bytes; bool stdcall_, scan; i8 copy, cs; char hook; i16 slot; u8 group; } Nat; // slot > 0: hàm thứ slot - 1 của một giao diện COM
+static int scan_kind(const Nat *x, const u64 *v) { return !x->scan ? 0 : strstr(x->name, "scanf_s") || (!strncmp(x->name, "__stdio_common", 14) && v[0] & 1) || (!strncmp(x->name, "__conio_common", 14) && v[0] & 1) ? 2 : 1; }
 // Hàm trả về con trỏ tới vùng tĩnh của engine: chép xuống vùng thấp. Số dương: chừng ấy byte. -1: chuỗi, -2: chuỗi rộng, -3: struct lconv
 static const struct { const char *name; i8 copy; } copies[] = { { "localtime", 36 }, { "gmtime", 36 }, { "_localtime32", 36 }, { "_gmtime32", 36 }, { "_localtime64", 36 }, { "_gmtime64", 36 }, { "asctime", -1 }, { "ctime", -1 }, { "_ctime32", -1 }, { "_ctime64", -1 },
     { "strerror", -1 }, { "_strerror", -1 }, { "setlocale", -1 }, { "getenv", -1 }, { "inet_ntoa", -1 }, { "GetCommandLineA", -1 }, { "tmpnam", -1 }, { "_wcserror", -2 }, { "_wasctime", -2 }, { "_wctime", -2 }, { "_wgetenv", -2 }, { "GetCommandLineW", -2 }, { "_wsetlocale", -2 }, { "localeconv", -3 },
@@ -1009,7 +1013,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
         }
         case 'm': case 'M': wide = *s == 'M'; fmt = (void *)(u64)*q++; fmt_slot = n; v[n++] = (u64)fmt; break;
         case 'v':
-            if (fmt) newfmt = spread(fmt, wide, x->scan, &q, v, &n, 90);
+            if (fmt) newfmt = spread(fmt, wide, scan_kind(x, v), &q, v, &n, 90);
             else if (!strcmp(x->name,"_vcomp_fork")) {
                 for (u32 k=0;k<v[1] && k<60 && q<top;k++) v[n++]=*q++;
             } else for (int k = 0; k < 8 && q < top; k++) v[n++] = *q++;
@@ -1017,7 +1021,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
         case 'V': {
             u32 *list = (u32 *)(u64)*q++; int k = 0;
             u64 *t = alloca(90 * 8); memset(t, 0, 90 * 8);
-            if (fmt) newfmt = spread(fmt, wide, x->scan, &list, t, &k, 90);
+            if (fmt) newfmt = spread(fmt, wide, scan_kind(x, v), &list, t, &k, 90);
             v[n++] = (u64)t;
             break;
         }

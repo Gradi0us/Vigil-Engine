@@ -713,6 +713,7 @@ extern u32 wow_door_add(Module *m, u64 at, u32 n) __attribute__((weak));     // 
 static Image *made; // mọi ảnh tích hợp đã dựng
 static pthread_mutex_t made_lock = PTHREAD_MUTEX_INITIALIZER;
 
+u64 msvcrt_low, msvcrt_size, ucrt_low, ucrt_size; // nt_crt.c: ảnh của msvcrt.dll và ucrtbase.dll
 // Dựng ảnh PE cho một DLL tích hợp. Mỗi hàm một cửa 16 byte: 5 byte nop để thư viện móc hàm có chỗ ghi lệnh nhảy, rồi F4 <số>.
 // Hàm Windows chỉ xuất ở kernelbase; chương trình dò ở kernel32 phải thấy là không có
 static const char base_only[] = "WaitOnAddress WakeByAddressSingle WakeByAddressAll VirtualAlloc2 MapViewOfFile3 MapViewOfFile3FromApp";
@@ -822,7 +823,7 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
     u32 first32 = w32 && n ? wow_door_add(&im->m, (u64)b + doors, (u32)n) : 0, at_g = (at_s + (u32)chars + 3) & ~3u; // bảng xuất thứ hai: chính Windows 32 bit thấy nó
     for (int i = 0; i < n; i++) {
         u32 stub = 0x1000 + 16 * (u32)i, num = ex[i].number - 1;
-        memcpy(b + stub, "\x0f\x1f\x44\0\0\xf4", 6); wr32(b + stub + 6, num); memset(b + stub + 10, 0xcc, 6);
+        memcpy(b + stub, "\x0f\x1f\x44\0\0\xf4", 6); wr32(b + stub + 6, num); b[stub + 10] = 0xc3; memset(b + stub + 11, 0xcc, 5); // C3: nơi "đang đứng" của một hàm đã vào trong (nt_seh.c)
         wr32(b + at_f + 4 * (ex[i].ordinal - 1), stub); wr32(b + at_n + 4 * (u32)i, str); wr16(b + at_o + 2 * (u32)i, (u16)(ex[i].ordinal - 1));
         strcpy((char *)b + str, ex[i].name); str += (u32)strlen(ex[i].name) + 1;
         if (w32) {
@@ -845,6 +846,8 @@ static Image *image_build(const char *bare, const char *keys) { // đang giữ m
         im->side = true; strcpy(im->m.name, "comctl32.dll");
         snprintf(im->m.path, sizeof(im->m.path), "C:\\Windows\\WinSxS\\%s_microsoft.windows.common-controls_6595b64144ccf1df_6.0.%u.1_none_%s\\comctl32.dll", WOW_ON ? "x86" : "amd64", WIN_BUILD, WOW_ON ? "a8625c1886757984" : "3e0a1b8ea2ff0a8b");
     }
+    if (!strcmp(bare, "msvcrt")) msvcrt_low = (u64)b, msvcrt_size = size;
+    if (!strcmp(bare, "ucrtbase")) ucrt_low = (u64)b, ucrt_size = size;
     im->next_made = made; made = im;
     return im;
 }

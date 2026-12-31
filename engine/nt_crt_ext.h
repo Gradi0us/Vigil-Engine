@@ -266,9 +266,9 @@ static _Noreturn void throw_std(Cpu *c, bool cast, const char *text) {
     typedef struct { u32 props; i32 type, disp[3], size, copy; } Kind;
     typedef struct { TypeDesc t[2]; Info info; i32 n, at[2]; Kind k[2]; Exc obj; } Blob;
     static Blob blob[2][2]; // [kiểu tên có std hay không][lớp]
-    Blob *b = &blob[crt_ucrt][cast];
+    Blob *b = &blob[UCRT][cast];
 #define RVA(p) (i32)((u64)(p) - (u64)b)
-    const char *ns = crt_ucrt ? "std@@" : "@";
+    const char *ns = UCRT ? "std@@" : "@";
     snprintf(b->t[0].raw, 24, ".?AV%s@%s", cast ? "bad_cast" : "bad_typeid", ns); snprintf(b->t[1].raw, 24, ".?AVexception@%s", ns);
     b->info.list = RVA(&b->n); b->n = 2;
     for (int i = 0; i < 2; i++) { b->k[i] = (Kind){ 0, RVA(&b->t[i]), { 0, -1, 0 }, sizeof(Exc), 0 }; b->at[i] = RVA(&b->k[i]); }

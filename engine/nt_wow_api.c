@@ -127,31 +127,70 @@ S(dllonexit) {
     RET(a[0]);
 }
 
-// qsort: heapsort tại chỗ, mọi con trỏ đưa cho hàm so sánh đều nằm trong mảng của chương trình
-static int cmp32(Cpu *c, u32 fn, u32 x, u32 y) { return (int)wow_call(c, fn, 2, (u64[]){ x, y }); }
+// Họ qsort: cùng dãy so sánh và đổi chỗ với CRT Windows (xem guest/xep.c); mọi con trỏ đưa cho hàm so sánh đều nằm trong mảng của chương trình.
+// Bản _s có thêm tham số ngữ cảnh đứng trước
+typedef struct { Cpu *c; u32 fn, ctx; bool s; } Cmp32;
+static int cmp32(const Cmp32 *k, u32 x, u32 y) { return (int)wow_call(k->c, k->fn, k->s ? 3 : 2, k->s ? (u64[]){ k->ctx, x, y } : (u64[]){ x, y }); }
 static void swap_n(u32 x, u32 y, u32 n) { u8 *p = PTR(u8, x), *q = PTR(u8, y); while (n--) { u8 t = *p; *p++ = *q; *q++ = t; } }
-S(qsort) {
-    u32 b = a[0], n = a[1], z = a[2], fn = a[3];
-    #define AT(i) (b + (i) * z)
-    if (n < 2 || !z) RET(0);
-    if (n <= 16) { for (u32 i = 1; i < n; i++) for (u32 j = i; j && cmp32(c, fn, AT(j - 1), AT(j)) > 0; j--) swap_n(AT(j - 1), AT(j), z); RET(0); }
-    for (u32 end = n, start = n / 2; end > 1; ) {
-        if (start) start--; else { end--; swap_n(AT(0), AT(end), z); }
-        for (u32 i = start, k; (k = 2 * i + 1) < end; i = k) {
-            if (k + 1 < end && cmp32(c, fn, AT(k), AT(k + 1)) < 0) k++;
-            if (cmp32(c, fn, AT(i), AT(k)) >= 0) break;
-            swap_n(AT(i), AT(k), z);
+static void sort32(const Cmp32 *k, u32 base, u32 n, u32 w) {
+    struct { u32 lo, hi; } todo[32]; int top = 0;
+    if (n < 2 || !w) return;
+    u64 lo = base, hi = base + (u64)(n - 1) * w;
+    for (;;) {
+        u64 count = (hi - lo) / w + 1;
+        if (count <= 8) {
+            for (; hi > lo; hi -= w) {
+                u64 most = lo;
+                for (u64 p = lo + w; p <= hi; p += w) if (cmp32(k, (u32)p, (u32)most) > 0) most = p;
+                if (most != hi) swap_n((u32)most, (u32)hi, w);
+            }
+        } else {
+            u64 mid = lo + count / 2 * w, i = lo, j = hi;
+            if (cmp32(k, (u32)lo, (u32)mid) > 0) swap_n((u32)lo, (u32)mid, w);
+            if (cmp32(k, (u32)lo, (u32)hi) > 0) swap_n((u32)lo, (u32)hi, w);
+            if (cmp32(k, (u32)mid, (u32)hi) > 0) swap_n((u32)mid, (u32)hi, w);
+            for (;;) {
+                if (mid > i) do i += w; while (i < mid && cmp32(k, (u32)i, (u32)mid) <= 0);
+                if (mid <= i) do i += w; while (i <= hi && cmp32(k, (u32)i, (u32)mid) <= 0);
+                do j -= w; while (j > mid && cmp32(k, (u32)j, (u32)mid) > 0);
+                if (j < i) break;
+                if (i != j) swap_n((u32)i, (u32)j, w);
+                if (mid == j) mid = i;
+            }
+            j += w;
+            if (mid < j) do j -= w; while (j > mid && !cmp32(k, (u32)j, (u32)mid));
+            if (mid >= j) do j -= w; while (j > lo && !cmp32(k, (u32)j, (u32)mid));
+            if (j - lo >= hi - i) {
+                if (lo < j) { todo[top].lo = (u32)lo; todo[top++].hi = (u32)j; }
+                if (i < hi) { lo = i; continue; }
+            } else {
+                if (i < hi) { todo[top].lo = (u32)i; todo[top++].hi = (u32)hi; }
+                if (lo < j) { hi = j; continue; }
+            }
         }
+        if (!top) return;
+        lo = todo[--top].lo; hi = todo[top].hi;
     }
-    RET(0);
-    #undef AT
 }
-S(bsearch) {
-    for (u32 lo = 0, hi = a[2]; lo < hi; ) { u32 mid = lo + (hi - lo) / 2, at = a[1] + mid * a[3]; int d = cmp32(c, a[4], a[0], at); if (!d) RET(at); if (d < 0) hi = mid; else lo = mid + 1; }
-    RET(0);
+static u32 search32(const Cmp32 *k, const u32 *a) {
+    for (u32 lo = 0, hi = a[2]; lo < hi; ) { u32 mid = lo + (hi - lo) / 2, at = a[1] + mid * a[3]; int d = cmp32(k, a[0], at); if (!d) return at; if (d < 0) hi = mid; else lo = mid + 1; }
+    return 0;
 }
-S(lfind) { for (u32 k = 0, n = *PTR(u32, a[2]); k < n; k++) if (!cmp32(c, a[4], a[0], a[1] + k * a[3])) RET(a[1] + k * a[3]); RET(0); }
-S(lsearch) { if (s_lfind(c, a, out) && *out) return true; u32 at = a[1] + (*PTR(u32, a[2]))++ * a[3]; memmove(PTR(void, at), PTR(void, a[0]), a[3]); RET(at); }
+static u32 find32(const Cmp32 *k, const u32 *a, bool add) {
+    u32 *n = PTR(u32, a[2]), i = 0;
+    for (; i < *n; i++) if (!cmp32(k, a[0], a[1] + i * a[3])) return a[1] + i * a[3];
+    if (!add) return 0;
+    ++*n; memmove(PTR(void, a[1] + i * a[3]), PTR(void, a[0]), a[3]);
+    return a[1] + i * a[3];
+}
+S(qsort) { sort32(&(Cmp32){ c, a[3], 0, false }, a[0], a[1], a[2]); RET(0); }
+S(qsort_s) { sort32(&(Cmp32){ c, a[3], a[4], true }, a[0], a[1], a[2]); RET(0); }
+S(bsearch) { RET(search32(&(Cmp32){ c, a[4], 0, false }, a)); }
+S(bsearch_s) { RET(search32(&(Cmp32){ c, a[4], a[5], true }, a)); }
+S(lfind) { RET(find32(&(Cmp32){ c, a[4], 0, false }, a, false)); }
+S(lfind_s) { RET(find32(&(Cmp32){ c, a[4], a[5], true }, a, false)); }
+S(lsearch) { RET(find32(&(Cmp32){ c, a[4], 0, false }, a, true)); }
+S(lsearch_s) { RET(find32(&(Cmp32){ c, a[4], a[5], true }, a, true)); }
 // Lớp chữ của bảng mã "C": ký tự ngoài ASCII không thuộc lớp nào
 #define CT(n, e) S(n) { u32 v = a[0]; RET(e); }
 CT(isupper, v - 'A' < 26) CT(islower, v - 'a' < 26 ? 2 : 0) CT(isdigit, v - '0' < 10 ? 4 : 0) CT(isalpha, (v | 32) - 'a' < 26 && v < 128 ? 0x100 : 0) CT(isalnum, ((v | 32) - 'a' < 26 && v < 128) || v - '0' < 10 ? 0x104 : 0)
@@ -517,7 +556,8 @@ S(beginthread) { u32 n = stack_reserve(); if (a[1] < n) a[1] = n; return false; 
 
 // nt_wow_seh.c
 #define X(n) bool wow_s_##n(Cpu *c, u32 *a, u64 *out);
-X(RaiseException) X(Restore) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
+X(uncaught_old) X(processing) X(current_ctx) X(adjust_ptr) X(destruct) X(tail) X(node) X(RtlRaiseException) X(RtlRaiseStatus) X(NtRaise) X(NtContinue) X(BackTrace) X(AddVch) X(RemoveVch) X(setjmp3) X(local_unwind2) X(local_unwind4) X(global_unwind2) X(longjmp_unwind) X(longjmp_unwind4) X(cast) X(typeid) X(castvoid) X(ti_name) X(ti_compare) X(ti_hash) X(exc_dtor) X(exc_what)
+X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
 #undef X
 bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out); // nt_wow_com.c
 #define X(n) bool wow_r_##n(Cpu *c, u32 *a, u64 *out); // nt_wow_res.c
@@ -560,7 +600,7 @@ const WowSpecial wow_specials[] = {
     { "___lc_locale_name_func", -1, s_locale_names }, { "___lc_handle_func", -1, s_locale_handles },
     { "_get_stream_buffer_pointers", -1, s_stream_ptrs },
     { "__iob_func", -1, s_iob_func }, { "__p__iob", -1, s_iob_func }, { "__acrt_iob_func", -1, s_acrt_iob }, { "_errno", -1, s_errno_ }, { "__getmainargs", -1, s_getmainargs }, { "__wgetmainargs", -1, s_wgetmainargs },
-    { "_initterm", -1, s_initterm }, { "_initterm_e", -1, s_initterm_e }, { "__dllonexit", -1, s_dllonexit }, { "qsort", -1, s_qsort }, { "bsearch", -1, s_bsearch }, { "_lfind", -1, s_lfind }, { "_lsearch", -1, s_lsearch },
+    { "_initterm", -1, s_initterm }, { "_initterm_e", -1, s_initterm_e }, { "__dllonexit", -1, s_dllonexit }, { "qsort", -1, s_qsort }, { "bsearch", -1, s_bsearch }, { "_lfind", -1, s_lfind }, { "_lsearch", -1, s_lsearch }, { "qsort_s", -1, s_qsort_s }, { "bsearch_s", -1, s_bsearch_s }, { "_lfind_s", -1, s_lfind_s }, { "_lsearch_s", -1, s_lsearch_s },
     A(isupper, -1) A(islower, -1) A(isdigit, -1) A(isalpha, -1) A(isalnum, -1) A(isxdigit, -1) A(isspace, -1) A(tolower, -1) A(toupper, -1) A(abs, -1) { "labs", -1, s_abs }, { "_abs64", -1, s_llabs }, { "llabs", -1, s_llabs }, { "_ftol", -1, s_ftol }, { "_ftol2", -1, s_ftol }, { "_ftol2_sse", -1, s_ftol },
     A(FormatMessageA, 28) A(FormatMessageW, 28)
     A(LoadLibraryA, 4) A(LoadLibraryW, 4) A(LoadLibraryExA, 12) A(LoadLibraryExW, 12) A(GetModuleHandleA, 4) A(GetModuleHandleW, 4) A(GetModuleHandleExA, 12) A(GetModuleHandleExW, 12)
@@ -574,9 +614,16 @@ const WowSpecial wow_specials[] = {
     A(CreateThread, 24) { "_beginthreadex", -1, s_beginthreadex }, { "_beginthread", -1, s_beginthread }, A(SetWindowsHookExA, 16) A(SetWindowsHookExW, 16) A(SendMessageA, 16) A(SendMessageW, 16) A(SendDlgItemMessageA, 20) A(SendDlgItemMessageW, 20) A(SendInput, 12) A(GetRawInputData, 20)
     A(GetStartupInfoA, 4) A(GetStartupInfoW, 4) A(GetLogicalProcessorInformation, 8) A(GetLogicalProcessorInformationEx, 12) A(IsWow64Process, 8) A(IsWow64Process2, 12) A(GetSystemInfo, 4) A(GetNativeSystemInfo, 4) A(VirtualQuery, 12) A(VirtualQueryEx, 16)
     A(GetWindowLongA, 8) A(GetWindowLongW, 8) A(SetWindowLongA, 12) A(SetWindowLongW, 12) A(GetClassLongA, 8) A(GetClassLongW, 8) A(SetClassLongA, 12) A(SetClassLongW, 12)
-    { "RaiseException", 16, wow_s_RaiseException }, { "NtContinue", 8, wow_s_Restore }, { "ZwContinue", 8, wow_s_Restore }, { "RtlRestoreContext", 8, wow_s_Restore }, { "SetUnhandledExceptionFilter", 4, wow_s_SetFilter }, { "UnhandledExceptionFilter", 4, wow_s_CallFilter }, { "RtlUnwind", 16, wow_s_RtlUnwind },
-    { "AddVectoredExceptionHandler", 8, wow_s_AddVeh }, { "RemoveVectoredExceptionHandler", 4, wow_s_RemoveVeh }, { "_setjmp", -1, wow_s_setjmp }, { "_setjmp3", -1, wow_s_setjmp }, { "setjmp", -1, wow_s_setjmp }, { "longjmp", -1, wow_s_longjmp },
-    { "__CxxFrameHandler3", -1, wow_s_cxx3 }, { "_CxxThrowException", 8, wow_s_cxxthrow },
+    { "RaiseException", 16, wow_s_RaiseException }, { "SetUnhandledExceptionFilter", 4, wow_s_SetFilter }, { "UnhandledExceptionFilter", 4, wow_s_CallFilter }, { "RtlUnwind", 16, wow_s_RtlUnwind },
+    { "AddVectoredExceptionHandler", 8, wow_s_AddVeh }, { "RemoveVectoredExceptionHandler", 4, wow_s_RemoveVeh }, { "_setjmp", -1, wow_s_setjmp }, { "_setjmp3", -1, wow_s_setjmp3 }, { "setjmp", -1, wow_s_setjmp }, { "longjmp", -1, wow_s_longjmp },
+    { "__uncaught_exception", -1, wow_s_uncaught_old }, { "__processing_throw", -1, wow_s_processing }, { "__current_exception_context", -1, wow_s_current_ctx }, { "__AdjustPointer", -1, wow_s_adjust_ptr }, { "__DestructExceptionObject", -1, wow_s_destruct },
+    { "vg_seh_node", -1, wow_s_node }, { "vg_raise_tail", -1, wow_s_tail }, { "vg_exc_dtor", 4, wow_s_exc_dtor }, { "vg_exc_what", 0, wow_s_exc_what },
+    { "RtlRaiseException", 4, wow_s_RtlRaiseException }, { "RtlRaiseStatus", 4, wow_s_RtlRaiseStatus }, { "NtRaiseException", 12, wow_s_NtRaise }, { "ZwRaiseException", 12, wow_s_NtRaise }, { "NtContinue", 8, wow_s_NtContinue }, { "ZwContinue", 8, wow_s_NtContinue }, { "RtlRestoreContext", 8, wow_s_NtContinue },
+    { "RtlCaptureStackBackTrace", 16, wow_s_BackTrace }, { "CaptureStackBackTrace", 16, wow_s_BackTrace }, { "RtlSetUnhandledExceptionFilter", 4, wow_s_SetFilter },
+    { "RtlAddVectoredExceptionHandler", 8, wow_s_AddVeh }, { "RtlRemoveVectoredExceptionHandler", 4, wow_s_RemoveVeh }, { "AddVectoredContinueHandler", 8, wow_s_AddVch }, { "RtlAddVectoredContinueHandler", 8, wow_s_AddVch }, { "RemoveVectoredContinueHandler", 4, wow_s_RemoveVch }, { "RtlRemoveVectoredContinueHandler", 4, wow_s_RemoveVch },
+    { "_local_unwind2", -1, wow_s_local_unwind2 }, { "_local_unwind4", -1, wow_s_local_unwind4 }, { "_global_unwind2", -1, wow_s_global_unwind2 }, { "_seh_longjmp_unwind", 4, wow_s_longjmp_unwind }, { "_seh_longjmp_unwind4", 4, wow_s_longjmp_unwind4 },
+    { "__RTDynamicCast", -1, wow_s_cast }, { "__RTtypeid", -1, wow_s_typeid }, { "__RTCastToVoid", -1, wow_s_castvoid }, { "__std_type_info_name", -1, wow_s_ti_name }, { "__std_type_info_compare", -1, wow_s_ti_compare }, { "__std_type_info_hash", -1, wow_s_ti_hash },
+    { "__CxxFrameHandler", -1, wow_s_cxx3 }, { "__CxxFrameHandler2", -1, wow_s_cxx3 }, { "__CxxFrameHandler3", -1, wow_s_cxx3 }, { "_CxxThrowException", 8, wow_s_cxxthrow },
     { "__current_exception", -1, wow_s_current }, { "__uncaught_exceptions", -1, wow_s_uncaught },
     { "__std_exception_copy", -1, wow_s_excopy }, { "__std_exception_destroy", -1, wow_s_exfree },
     { "_except_handler3", -1, wow_s_handler3 }, { "_except_handler4_common", -1, wow_s_handler4 },
