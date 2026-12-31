@@ -1089,6 +1089,12 @@ static int font_remove_mem(int id) { for (FontFile *f = font_files; f; f = f->ne
 #include "font_api.h"
 int vfont_count(void) { gui_lock(); fonts_scan(); const int n = face_n; gui_unlock(); return n; }
 void *vfont_at(int i) { gui_lock(); void *f = i < face_n && !faces[i]->dead ? faces[i] : NULL; gui_unlock(); return f; }
+// Số đo thiết kế (1/2048 em) mà GDI+ và DirectWrite đọc khác số đo GDI ở vài phông: khoảng cách dòng của Arial, Times New Roman; Microsoft Sans Serif có bảng VDMX riêng cho GDI
+static bool design_metric(const struct Subst *b, int *asc, int *desc, int *gap) {
+    static const struct { const char *name; i16 asc, desc, gap; } plus[] = { { "Arial", 1854, 434, 67 }, { "Helvetica", 1854, 434, 67 }, { "Times New Roman", 1825, 443, 87 }, { "Times", 1825, 443, 87 }, { "Microsoft Sans Serif", 1888, 430, 0 }, { "MS Sans Serif", 1888, 430, 0 }, { "MS Shell Dlg", 1888, 430, 0 } };
+    for (size_t i = 0; i < sizeof plus / sizeof *plus; i++) if (!strcmp(b->name, plus[i].name)) { *asc = plus[i].asc; *desc = plus[i].desc; *gap = plus[i].gap; return true; }
+    return false;
+}
 static void vfont_fill(FontFace *f, const struct Subst *b, VFont *o) {
     memset(o, 0, sizeof(*o));
     o->face = f; o->family = f->names[0]; o->style = f->style; o->path = f->file->path; o->data = f->file->p; o->size = f->file->n; o->upem = f->upem > 0 ? f->upem : 1000; o->glyphs = f->glyphs; o->weight = f->weight; o->italic = f->italic; o->fixed = f->fixed; o->symbol = f->symbol;
@@ -1096,9 +1102,7 @@ static void vfont_fill(FontFace *f, const struct Subst *b, VFont *o) {
     face_measure(f);
     o->asc = f->win_asc; o->desc = f->win_desc; o->gap = MAX(f->gap - (f->win_asc + f->win_desc - f->asc - f->desc), 0); o->xh = f->zone[1]; o->cap = f->zone[2]; o->under_y = f->under_y; o->under_h = f->under_h; o->strike_y = f->strike_y; o->strike_h = f->strike_h; o->wide = 1;
     if (b) { o->asc = (int)lround(b->asc * o->upem / 2048.); o->desc = (int)lround(b->desc * o->upem / 2048.); o->gap = 0; o->wide = (float)b->wide / 100;
-        // số đo thiết kế mà GDI+ và DirectWrite đọc khác số đo GDI ở vài phông: khoảng cách dòng của Arial, Times New Roman; Microsoft Sans Serif có bảng VDMX riêng cho GDI
-        static const struct { const char *name; i16 asc, desc, gap; } plus[] = { { "Arial", 1854, 434, 67 }, { "Helvetica", 1854, 434, 67 }, { "Times New Roman", 1825, 443, 87 }, { "Times", 1825, 443, 87 }, { "Microsoft Sans Serif", 1888, 430, 0 }, { "MS Sans Serif", 1888, 430, 0 }, { "MS Shell Dlg", 1888, 430, 0 } };
-        for (size_t i = 0; i < sizeof plus / sizeof *plus; i++) if (!strcmp(b->name, plus[i].name)) { o->asc = (int)lround(plus[i].asc * o->upem / 2048.); o->desc = (int)lround(plus[i].desc * o->upem / 2048.); o->gap = (int)lround(plus[i].gap * o->upem / 2048.); }
+        int asc, desc, gap; if (design_metric(b, &asc, &desc, &gap)) o->asc = (int)lround(asc * o->upem / 2048.), o->desc = (int)lround(desc * o->upem / 2048.), o->gap = (int)lround(gap * o->upem / 2048.);
     }
 }
 bool vfont_info(void *face, VFont *o) { if (!face) return false; gui_lock(); vfont_fill(face, NULL, o); gui_unlock(); return true; }

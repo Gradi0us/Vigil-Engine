@@ -391,15 +391,15 @@ static u64 updown_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
 
 // ==== thẻ ====
 typedef struct { u16 *text; int image; u64 data; u32 state; Rect r; } TabItem;
-typedef struct { bool ready; TabItem *it; int n, cap, cur, iw, ih, H, rows, padx; u64 images; } Tab; // iw, ih: cỡ do chương trình đặt; H: bề cao đã tính
+typedef struct { bool ready; TabItem *it; int n, cap, cur, iw, ih, H, rows, padx, pady; u64 images; } Tab; // iw, ih: cỡ do chương trình đặt; H: bề cao đã tính
 typedef struct { u32 mask, state, state_mask, pad; u64 text; i32 cap, image; u64 data; } TcItem;
 _Static_assert(sizeof(TcItem) == 40, "TCITEM");
 static void tab_free(Win *w) { Tab *t = w->ctl; for (int i = 0; i < t->n; i++) free(t->it[i].text); free(t->it); }
 static void tab_layout(const Win *w, Tab *t) {
     const int W = width(w->cr), fh = gdi_font_info(ctl_font(w)).height; const bool fixed = w->style & 0x400; int x = 2, row = 0; const Images *g = images_get(t->images);
-    t->H = t->ih ? t->ih : MAX(fh + 8, g ? g->h + 6 : 0);
+    t->H = t->ih ? t->ih : MAX(fh, g ? g->h : 0) + 2 + 2 * t->pady;
     for (int i = 0; i < t->n; i++) {
-        TabItem *k = &t->it[i]; const int tw = k->text ? gdi_measure(ctl_font(w), k->text, -1, NULL) : 0, cw = fixed && t->iw ? t->iw : MAX(tw + (g && k->image >= 0 ? g->w + 6 : 0) + 2 * MAX(t->padx, 6), 20);
+        TabItem *k = &t->it[i]; const int tw = k->text ? gdi_measure(ctl_font(w), k->text, -1, NULL) : 0, cw = fixed ? (t->iw ? t->iw : 96) : MAX(tw + (g && k->image >= 0 ? g->w + 6 : 0) + 2 * t->padx, 20);
         if (w->style & 0x200 && x + cw > W && x > 2) x = 2, row++; // TCS_MULTILINE
         k->r = (Rect){ x, 2 + row * t->H, x + cw, 2 + (row + 1) * t->H };
         x += cw;
@@ -417,7 +417,7 @@ static u64 tab_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
     CONTROL(Tab, tab_free);
     if (font_msg(h, w, msg, wp, lp, &r)) return r;
     const int i = (int)wp; const bool wide = msg >= 0x133c, have = i >= 0 && i < t->n; TcItem *k = (TcItem *)lp;
-    if (!t->ready) t->ready = true, t->cur = -1;
+    if (!t->ready) t->ready = true, t->cur = -1, t->padx = 6, t->pady = 3;
     switch (msg) {
     case WM_NCCREATE: w->style |= WS_CLIPSIBLINGS; return def_proc(h, msg, wp, lp, uni); // trang của thẻ nằm đè lên nó
     case WM_PAINT: {
@@ -481,7 +481,7 @@ static u64 tab_proc(u32 h, u32 msg, u64 wp, u64 lp, bool uni) {
         const int d = wp ? -1 : 1; q->l += 4 * d; q->t += (t->rows * t->H + 4) * d; q->r -= 4 * d; q->b -= 4 * d;
         return 0; }
     case 0x1329: tab_layout(w, t); r = (u64)(u16)t->iw | (u64)(u16)t->H << 16; t->iw = (i16)lp; t->ih = (i16)(lp >> 16); redraw(h); return r;
-    case 0x132b: t->padx = (i16)lp; redraw(h); return 0;
+    case 0x132b: t->padx = (i16)lp; t->pady = (i16)(lp >> 16); redraw(h); return 0;
     case 0x132c: tab_layout(w, t); return t->n ? (u64)t->rows : 0;
     default: return def_proc(h, msg, wp, lp, uni);
     }

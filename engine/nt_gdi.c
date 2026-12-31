@@ -3210,7 +3210,7 @@ bool gfont_find(const u16 *name, int weight, bool italic, bool loose, const void
     if (f || loose || subst_of(name)) f = font_pick(&lf, &sub);
     if (f) {
         *face = f; *upem = sub ? 2048 : f->upem; *asc = sub ? sub->asc : f->win_asc; *desc = sub ? sub->desc : f->win_desc; ok = true; *bold = f->weight >= 600; *slant = f->italic;
-        const int gap = sub ? 0 : f->gap - (f->win_asc + f->win_desc - f->asc - f->desc); *line = *asc + *desc + MAX(gap, 0);
+        int gap = sub ? 0 : f->gap - (f->win_asc + f->win_desc - f->asc - f->desc); if (sub) design_metric(sub, asc, desc, &gap); *line = *asc + *desc + MAX(gap, 0);
     }
     gui_unlock(); return ok;
 }
