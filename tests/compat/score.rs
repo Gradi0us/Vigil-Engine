@@ -1,6 +1,7 @@
 // Chấm điểm tương thích: so đầu ra của Vigil với đáp án chạy trên Windows 11, từng dòng theo tên.
 //   rustc -O --edition 2021 tests/compat/score.rs -o score
-//   ./score <areas.tsv> <đáp án>/a <đáp án>/b <đầu ra Vigil> <báo cáo.md> <lệch.txt>
+//   ./score <areas.tsv> <đáp án>/a <đáp án>/b <đầu ra Vigil> <báo cáo.md> <lệch.txt> [tiêu đề]
+// Có tiêu đề: báo cáo riêng, con số đầu là tỉ lệ dòng đúng chứ không phải điểm có trọng số.
 // Dòng nào hai lượt trên Windows đã khác nhau thì không tính (không ổn định).
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -50,6 +51,9 @@ fn normalize(line: &str) -> String {
 
 fn area_of(probe: &str, section: &str) -> String {
     let head = probe.split("__").next().unwrap_or(probe);
+    if head == "dotnet" && probe != "dotnet__basic" {
+        return "dotnet_lib".to_string(); // trọng số 0: báo riêng, không đổi cách tính điểm chung
+    }
     if head != "that" {
         return head.to_string();
     }
@@ -77,8 +81,8 @@ impl Tally {
 
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    if a.len() != 6 {
-        eprintln!("score <areas.tsv> <oracle-a> <oracle-b> <vigil> <report.md> <diff.txt>");
+    if a.len() != 6 && a.len() != 7 {
+        eprintln!("score <areas.tsv> <oracle-a> <oracle-b> <vigil> <report.md> <diff.txt> [title]");
         std::process::exit(2);
     }
     let weights: Vec<(String, f64, String)> = fs::read_to_string(&a[0])
@@ -149,7 +153,13 @@ fn main() {
     let total = if has32 { X64_SHARE * s64 + (1.0 - X64_SHARE) * s32 } else { s64 };
 
     let mut r = String::new();
-    let _ = writeln!(r, "## Điểm tương thích: {total:.1}% (x64 {s64:.1}%, x86 {s32:.1}%)\n");
+    if let Some(title) = a.get(6) {
+        let sum = |arch: &str| areas.iter().filter(|(k, _)| arch.is_empty() || k.0 == arch).fold(Tally::default(), |s, (_, t)| Tally { pass: s.pass + t.pass, total: s.total + t.total });
+        let cell = |t: Tally| format!("{:.1}% ({}/{} dòng)", t.pct(), t.pass, t.total);
+        let _ = writeln!(r, "## {title}: {} | x64 {} | x86 {}\n", cell(sum("")), cell(sum("x64")), cell(sum("x86")));
+    } else {
+        let _ = writeln!(r, "## Điểm tương thích: {total:.1}% (x64 {s64:.1}%, x86 {s32:.1}%)\n");
+    }
     let _ = writeln!(r, "{unstable} dòng bị loại vì hai lượt chạy trên Windows đã khác nhau.\n");
     let _ = writeln!(r, "| Khu | Trọng số | x64 | x86 |\n|---|---|---|---|");
     for (name, weight, _) in &weights {

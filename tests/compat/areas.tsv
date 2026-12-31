@@ -13,3 +13,4 @@ media	6	Âm thanh, phim
 net	2	Mạng
 com	1	COM, vỏ Windows
 dotnet	2	Chương trình .NET
+dotnet_lib	0	Thư viện và máy ảo .NET (báo riêng, không tính vào điểm)

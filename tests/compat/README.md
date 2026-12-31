@@ -15,6 +15,15 @@ Microsoft, đồ hoạ WARP) rồi chạy trên Vigil Engine (ARM64 thật, đ�
 thoại, game cần chống gian lận hay DRM ở mức driver (engine không vượt qua các lớp đó), và những phần máy chạy đáp án
 không có (loa, tay cầm, GPU rời, driver Vulkan của Windows).
 
+## Bộ chạy .NET tự viết
+
+Bộ dò `dotnet__*` chạy hai lần: bằng Wine Mono (tính vào điểm qua `dotnet__basic`, các bộ dò .NET còn lại ở khu
+`dotnet_lib` có trọng số 0) và bằng bộ chạy viết riêng (`VIGIL_CLR=native`). `dotnet.sh` chấm cả hai với cùng đáp án
+Windows 11, theo số dòng đúng, in ở nhật ký dưới tiêu đề "BỘ CHẠY .NET TỰ VIẾT" và ghi vào `report-native.md`,
+`diff-native.txt`, `report-winemono.md`, `diff-winemono.txt`. Phần này không đổi điểm chung.
+
+Bộ dò .NET phải dịch được bằng csc của .NET Framework 4 (C# 5), chỉ dùng mscorlib, System và System.Core.
+
 ## Chạy lại
 
 Đẩy lên nhánh `dev` hoặc chạy tay workflow `compat`. Kết quả ở phần Summary và tệp `vigil` của lượt chạy.

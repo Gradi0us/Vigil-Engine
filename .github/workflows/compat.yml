@@ -101,6 +101,11 @@ jobs:
           sed -n '/| Bộ dò/,$p' out/report-head.md
           tar -cJf out/result.tar.xz -C out report-main.md report-head.md diff-main.txt diff-head.txt
           echo '-----BEGIN RESULT-----'; base64 -w 200 out/result.tar.xz; echo '-----END RESULT-----'
+      # Báo cáo riêng, hỏng cũng không ảnh hưởng điểm chính thức: cùng bộ dò .NET, cùng đáp án Windows 11, chạy bằng hai bộ chạy
+      - name: Bộ chạy .NET tự viết (VIGIL_CLR=native) so với Wine Mono
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bash tests/compat/dotnet.sh out/build-head/vigil-run out/mono out/probes out/win11 out/vigil-head out/score out
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -109,5 +114,6 @@ jobs:
             out/report-*.md
             out/diff-*.txt
             out/vigil-head
+            out/vigil-native
             out/vigil-main
           retention-days: 14
