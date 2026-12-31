@@ -1,0 +1,40 @@
+[vram MiB] texture=2620.62 dich=286.30 buffer=1617.78 staging=169.33 hon_hop=0.00 rong=0.00 lenh5s=880.19 bang5s=2379.04 tra_ngay=0.00 budget=9041.85 usage=4694.03 ext=0 ap_luc=1
+[vram MiB] texture=2620.62 dich=286.30 buffer=1617.83 staging=169.33 hon_hop=0.00 rong=0.00 lenh5s=587.41 bang5s=2411.04 tra_ngay=0.00 budget=9041.85 usage=4694.08 ext=0 ap_luc=1
+[vram MiB] texture=2620.62 dich=286.16 buffer=1618.03 staging=169.33 hon_hop=0.00 rong=0.00 lenh5s=880.15 bang5s=2347.04 tra_ngay=0.00 budget=9041.85 usage=4694.15 ext=0 ap_luc=1
+[vram MiB] texture=2620.62 dich=286.16 buffer=1618.03 staging=169.33 hon_hop=0.00 rong=0.00 lenh5s=880.03 bang5s=2315.04 tra_ngay=0.00 budget=9041.85 usage=4694.15 ext=0 ap_luc=1
+
+## 27/12 các lượt riêng (KẾT LUẬN: ~860 MiB buffer là raw_bc; còn ~758 MiB buffer loại khác cần tìm; mem.bclanh lại để staging phình 570 MiB)
+=== gpu.bctep=1
+da 35.245
+ghi 283 MB
+            Graphics:  4394024                        4394024
+           TOTAL PSS:  6234430            TOTAL RSS:  5365184       TOTAL SWAP PSS:   970156
+tb 24.9306 min 12.7 <=10: 0 n 36
+VIGIL_OPT=cao;gpu.astc=1;gpu.bctep=1;mem.dovram=1
+[vram MiB] texture=2620.62 dich=286.43 buffer=758.46 staging=169.21 hon_hop=0.00 rong=0.00 lenh5s=431.38 bang5s=2410.53 tra_ngay=0.00 budget=9041.85 usage=3834.72 ext=0 ap_luc=1
+[vram MiB] texture=2620.62 dich=286.43 buffer=758.46 staging=169.21 hon_hop=0.00 rong=0.00 lenh5s=431.40 bang5s=2410.53 tra_ngay=0.00 budget=9041.85 usage=3834.72 ext=0 ap_luc=1
+[vram MiB] texture=2620.62 dich=286.43 buffer=758.46 staging=169.21 hon_hop=0.00 rong=0.00 lenh5s=431.40 bang5s=2378.53 tra_ngay=0.00 budget=9041.85 usage=3834.72 ext=0 ap_luc=1
+[vram MiB] texture=2620.62 dich=286.43 buffer=758.46 staging=169.21 hon_hop=0.00 rong=0.00 lenh5s=431.29 bang5s=2314.53 tra_ngay=0.00 budget=9041.85 usage=3834.72 ext=0 ap_luc=1
+=== mem.bclanh=1
+da 36.356
+ghi 539 MB
+            Graphics:  4917036                        4917036
+           TOTAL PSS:  6721730            TOTAL RSS:  5824060       TOTAL SWAP PSS:   973174
+tb 24.45 min 17.5 <=10: 0 n 36
+VIGIL_OPT=cao;gpu.astc=1;mem.bclanh=1;mem.dovram=1
+[vram MiB] texture=2588.62 dich=286.30 buffer=758.07 staging=569.35 hon_hop=0.00 rong=0.00 lenh5s=629.27 bang5s=2400.20 tra_ngay=0.00 budget=9041.85 usage=4202.34 ext=0 ap_luc=1
+[vram MiB] texture=2588.62 dich=286.30 buffer=758.07 staging=567.35 hon_hop=0.00 rong=0.00 lenh5s=622.75 bang5s=2368.20 tra_ngay=0.00 budget=9041.85 usage=4200.34 ext=0 ap_luc=1
+[vram MiB] texture=2588.62 dich=286.30 buffer=758.07 staging=565.35 hon_hop=0.00 rong=0.00 lenh5s=622.64 bang5s=2304.20 tra_ngay=0.00 budget=9041.85 usage=4198.34 ext=0 ap_luc=1
+[vram MiB] texture=2588.62 dich=286.30 buffer=758.07 staging=564.01 hon_hop=0.00 rong=0.00 lenh5s=618.80 bang5s=2304.20 tra_ngay=0.00 budget=9041.85 usage=4197.00 ext=0 ap_luc=1
+=== mem.mipbc=1
+da 36.56
+ghi 199 MB
+            Graphics:  5293180                        5293180
+           TOTAL PSS:  7120003            TOTAL RSS:  6188288       TOTAL SWAP PSS:   962618
+tb 24.4417 min 17.5 <=10: 0 n 36
+VIGIL_OPT=cao;gpu.astc=1;mem.dovram=1;mem.mipbc=1
+[vram MiB] texture=2620.62 dich=286.32 buffer=1609.45 staging=169.58 hon_hop=0.00 rong=0.00 lenh5s=426.92 bang5s=2378.52 tra_ngay=0.00 budget=9041.85 usage=4685.97 ext=0 ap_luc=1
+[vram MiB] texture=2620.62 dich=286.32 buffer=1609.45 staging=169.58 hon_hop=0.00 rong=0.00 lenh5s=426.92 bang5s=2378.52 tra_ngay=0.00 budget=9041.85 usage=4685.97 ext=0 ap_luc=1
+[vram MiB] texture=2620.62 dich=286.32 buffer=1591.96 staging=169.58 hon_hop=0.00 rong=64.00 lenh5s=426.86 bang5s=2314.52 tra_ngay=64.00 budget=9041.85 usage=4668.48 ext=0 ap_luc=1
+[vram MiB] texture=2620.62 dich=286.32 buffer=1591.96 staging=169.58 hon_hop=0.00 rong=64.00 lenh5s=426.80 bang5s=2314.52 tra_ngay=64.00 budget=9041.85 usage=4668.48 ext=0 ap_luc=1
+=== he.cho=1 he.sodangky=1 mem.bangjit=1 mem.trajit=1 mem.day0=1 mem.demnguoi=1
