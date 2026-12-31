@@ -316,19 +316,21 @@ static void conv_ovf(Tr *t, u8 to_et, bool un) { Ent a = pop(t); if (t->fail) re
 static void arith_ovf(Tr *t, int op) { Ent b = pop(t), a = pop(t); if (t->fail) return; pair(t, &a, &b); const bool w = a.v != V_I4; const i32 y = src(t, &b), x = src(t, &a), d = pushv(t, w ? V_I8 : V_I4); emit(t, op + (w ? 6 : 0), d, x, y, NULL); }
 
 // ---- gọi phương thức ----
-static bool need_init(Class *c) { return c->has_cctor && atomic_load_explicit(&c->init, memory_order_acquire) != 2; }
+static bool need_init(Class *c) { return c->has_cctor && dom_neutral(c) ? true : c->has_cctor && atomic_load_explicit(&c->init, memory_order_acquire) != 2; }
 static void cinit(Tr *t, Class *c) { // trước khi chạm trường tĩnh, phương thức tĩnh, ctor
     cls_members(c);
     if (!c->has_cctor) { if (!c->init) atomic_store(&c->init, 2); return; }
     if (!need_init(c)) return;
     for (Ctx *x = t->cx; x; x = x->up) { if (x->m->cls == c && !x->inl && !(x->m == c->cctor)) { if ((x->m->flags & M_STATIC) || !strcmp(x->m->name, ".ctor")) { if (!c->before_field_init) return; } } if (x->m == c->cctor) return; }
-    for (u32 i = t->n; i-- > t->blk;) if (t->code[i].h == OP_CINIT && t->code[i].p == c) return;
-    flush_vol(t); emit(t, OP_CINIT, 0, 0, 0, c);
+    for (u32 i = t->n; i-- > t->blk;) if ((t->code[i].h == OP_CINIT || t->code[i].h == OP_DCINIT) && t->code[i].p == c) return;
+    flush_vol(t); emit(t, dom_neutral(c) ? OP_DCINIT : OP_CINIT, 0, 0, 0, c);
 }
 static bool translate_body(Tr *t, Ctx *cx, Body *b);
 static bool crawl_name(Method *m);
 // trường của đối tượng MarshalByRefObject khác `this`: có thể là proxy
-#define PXF do { if (px_mode && a.v == V_REF && !(a.k == E_SLOT && !a.off && cx->m->hasthis) && px_mbr(f->cls)) { const i32 s_ = src(t, &a); emit(t, OP_PXFLD, 0, s_, 0, f); } } while (0)
+// OP_PXFLD thay ô chứa proxy bằng một đối tượng tạm mang giá trị trường lấy từ xa, nên lệnh đọc ghi thường ngay sau vẫn đúng; ghi xong OP_PXFST gửi giá trị đi.
+static bool px_far(Tr *t, Ent *a, Field *f) { return px_mode && a->v == V_REF && !(a->k == E_SLOT && !a->off && t->cx->m->hasthis) && px_mbr(f->cls); }
+static void px_own(Tr *t, Ent *a) { const i32 s = src(t, a); if (s != a->home) emit(t, OP_MOV8, a->home, s, 0, NULL); *a = (Ent){ .k = E_HOME, .v = V_REF, .c = a->c, .home = a->home, .size = 8, .ins = -1 }; }
 static bool gives_up(Method *m) { return crawl_name(m) || (px_mode && m->hasthis && px_mbr(m->cls) && strcmp(m->name, ".ctor")) || (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg; }
 static int inline_state(Method *m) { // 1: có thể chép vào nơi gọi
     if (m->inl_state) return m->inl_state;
@@ -456,7 +458,7 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
         else { cls_vtable(m->cls); op = OP_CALLV; b = bd->slot; if (b < 0) { op = OP_CALLN; } }
     } else if (m->cls->is_dlg && m == m->cls->invoke) { op = OP_DLGINV; }
     else if ((m->flags & M_ABSTRACT) || (!m->is_icall && !m->is_pinvoke && !m->wrap && m->iflags & MI_RUNTIME && !m->cls->is_dlg)) op = OP_CALL;
-    else if (m->is_icall && !(m->iflags & MI_SYNC) && (m->icall || (m->icall = icall_find(m)))) { op = OP_CALLIC; if (virt && m->hasthis) emit(t, OP_NULLCK, 0, base, 0, NULL); }
+    else if (m->is_icall && !(m->iflags & MI_SYNC) && !(px_mode && m->hasthis && px_mbr(m->cls)) && (m->icall || (m->icall = icall_find(m)))) { op = OP_CALLIC; if (virt && m->hasthis) emit(t, OP_NULLCK, 0, base, 0, NULL); }
     else if (virt && m->hasthis) op = OP_CALLN;
     if (bad(t)) return;
     if (tail && (op == OP_CALL || op == OP_CALLN || op == OP_CALLV || op == OP_CALLC)) emit(t, OP_TAIL, 0, base, op, NULL);
@@ -516,7 +518,7 @@ static void push_static(Tr *t, Field *f, bool addr) {
     if (f->flags & F_LITERAL) { clr_type_error("System", "MissingFieldException", "Literal field %s", f->name); t->fail = true; return; }
     if (!f->has_rva || c->has_cctor) cinit(t, c);
     cls_layout(f->type);
-    if (f->tls) { const i32 d = pushv(t, V_I8); emit(t, OP_TLSADDR, d, 0, 0, f); if (!addr) { Ent p = pop(t); load_mem(t, f->type, &p, 0); } return; }
+    if (f->tls || (!f->has_rva && dom_neutral(c))) { const i32 d = pushv(t, V_I8); emit(t, OP_TLSADDR, d, 0, 0, f); if (!addr) { Ent p = pop(t); load_mem(t, f->type, &p, 0); } return; }
     void *at = static_addr(t->t, f);
     if (addr) { push_c8(t, (i64)at, V_I8, NULL); return; }
     const i32 d = push(t, f->type); emit(t, op_lds[f->type->st], d, 0, (i32)f->type->vsize, at);
@@ -778,19 +780,20 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
                 else { const i32 d = push(t, ft); (void)h; if (f->offset || ft->st < S_I4 || ft->st == S_VT) emit(t, ft->st == S_VT && ft->vsize == 8 ? OP_MOV8 : op_mov[ft->st], d, s + (i32)f->offset, (i32)ft->vsize, NULL); else t->st[t->sp - 1].ins = -1; }
                 break;
             }
-            PXF; load_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR)); if (vol) { home(t, &t->st[t->sp - 1]); fence(t); vol = false; } break;
+            if (px_far(t, &a, f)) { px_own(t, &a); emit(t, OP_PXFLD, -1, a.home, 0, f); } load_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR)); if (vol) { home(t, &t->st[t->sp - 1]); fence(t); vol = false; } break;
         }
         case 0x7c: { // ldflda
             Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } Ent a = pop(t); if (t->fail) return false; cls_layout(f->cls); vol = false;
             if (f->flags & F_STATIC) { push_static(t, f, true); break; }
             const i32 off = (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR);
             if (a.k == E_ADDR) { Ent *e = push_raw(t, E_ADDR, V_I8, cls_byref(f->type), 8); e->off = a.off + off; break; }
-            PXF; const bool ptr = a.v == V_I8 && f->cls->is_vt; const i32 s = src(t, &a), d = pushv(t, V_I8); t->st[t->sp - 1].c = cls_byref(f->type); emit(t, ptr ? OP_ADD8I : OP_LDFLDA, d, s, off, NULL); break;
+            if (px_far(t, &a, f)) { px_own(t, &a); emit(t, OP_PXFLD, -1, a.home, 2, f); } const bool ptr = a.v == V_I8 && f->cls->is_vt; const i32 s = src(t, &a), d = pushv(t, V_I8); t->st[t->sp - 1].c = cls_byref(f->type); emit(t, ptr ? OP_ADD8I : OP_LDFLDA, d, s, off, NULL); break;
         }
         case 0x7d: { // stfld
             Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } Ent v = pop(t), a = pop(t); if (t->fail) return false; cls_layout(f->cls);
-            if (f->flags & F_STATIC) { t->st[t->sp] = a; goto store_static; store_static:; cinit(t, f->cls); void *at = static_addr(t->t, f); coerce(t, &v, f->type); emit(t, op_sts[f->type->st], 0, src(t, &v), (i32)f->type->vsize, at); break; }
-            PXF; if (vol) fence(t); store_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR), &v); if (vol) { fence(t); vol = false; } break;
+            if (f->flags & F_STATIC) { t->st[t->sp] = a; goto store_static; store_static:; cinit(t, f->cls); if (dom_neutral(f->cls)) clr_unsupported("stfld trên trường tĩnh"); void *at = static_addr(t->t, f); coerce(t, &v, f->type); emit(t, op_sts[f->type->st], 0, src(t, &v), (i32)f->type->vsize, at); break; }
+            i32 far = -1; if (px_far(t, &a, f)) { px_own(t, &a); far = v.home + (i32)slot_size(f->type) + 16; if (far + 8 > t->max) t->max = far + 8; emit(t, OP_PXFLD, far, a.home, 1, f); }
+            if (vol) fence(t); store_mem(t, f->type, &a, (i32)f->offset + (f->cls->is_vt ? 0 : OBJ_HDR), &v); if (far >= 0) emit(t, OP_PXFST, 0, a.home, far, f); if (vol) { fence(t); vol = false; } break;
         }
         case 0x7e: case 0x7f: { Field *f = fld_token(cx->im, R32(p + 1), &cx->g); if (!f || bad(t)) { t->fail = true; return false; } push_static(t, f, o == 0x7f); if (vol && o == 0x7e) fence(t); vol = false; if (bad(t)) return false; break; }
         case 0x80: { // stsfld
@@ -799,7 +802,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
             if (need_init(f->cls) && v.vol) home(t, &v);
             cinit(t, f->cls);
             if (vol) fence(t);
-            if (f->tls) { const i32 s = src(t, &v), tmp = v.home + slot_size(f->type); if (tmp + 8 > t->max) t->max = tmp + 8; emit(t, OP_TLSADDR, tmp, 0, 0, f); emit(t, op_st[f->type->st], 0, tmp, s, PU(f->type->vsize)); }
+            if (f->tls || dom_neutral(f->cls)) { const i32 s = src(t, &v), tmp = v.home + slot_size(f->type); if (tmp + 8 > t->max) t->max = tmp + 8; emit(t, OP_TLSADDR, tmp, 0, 0, f); emit(t, op_st[f->type->st], 0, tmp, s, PU(f->type->vsize)); }
             else { const i32 s = src(t, &v); emit(t, op_sts[f->type->st], 0, s, (i32)f->type->vsize, static_addr(t->t, f)); }
             if (vol) fence(t); vol = false; break;
         }
@@ -872,7 +875,7 @@ static bool synth(ClrThread *t, Method *m) { // InternalCall, P/Invoke, Invoke c
     else if (m->flags & M_ABSTRACT) c = one_ins(m, OP_BADCALL, fr);
     else if (m->is_icall || (m->iflags & 3) == MI_RUNTIME) { if (!m->icall) m->icall = (m->cls->flags & 0x1000) && !strcmp(m->name, ".ctor") ? com_ctor : icall_find(m); c = one_ins(m, m->icall ? OP_ICBODY : OP_BADCALL, fr); }
     else if (m->is_pinvoke) { pinvoke_prepare(t, m); if (clr_pending_type_error()) return false; c = one_ins(m, OP_ICBODY, fr); }
-    if (!c) return false;
+    if (!c) return false; if (m->hasthis && c->h == op_table[OP_ICBODY] && px_mode && m->icall && px_mbr(m->cls) && m->cls->im->corlib && !m->no_inline) { Ins *q = perm(3 * sizeof *q); q[0].h = op_table[OP_PXCK]; q[0].p = m; q[1] = *c; m->nins = 2; c = q; } // hàm nội bộ của lớp MarshalByRefObject, như AppDomain.SetData
     __atomic_store_n(&m->ins, c, __ATOMIC_RELEASE);
     return true;
 }

@@ -128,6 +128,7 @@ static void scan(const Ins *q, u32 op, Scan *s) {
     if ((op >= OP_STE1 && op <= OP_STE8) || op == OP_STEREF) { ACC(d, AR | AG); ACC(a, AR | AG); ACC(b, op == OP_STE4 || op == OP_STE8 ? AR : AR | AG); return; }
     switch (op) {
     case OP_PXCK: ACC(0, AR | AG); return;
+    case OP_DCINIT: return;
     case OP_NOP: case OP_BR: case OP_FENCE: case OP_HOT: case OP_ABORTCK: return;
     case OP_CINIT: return;
     case OP_MOV_I1: case OP_MOV_U1: case OP_MOV_I2: case OP_MOV_U2: case OP_SX48: case OP_ZX48: ACC(a, AR | AG); ACC(d, AW | AG); return;
@@ -329,6 +330,7 @@ static void emit_one(u32 k, const Scan *sc) {
     case OP_NOP: return;
     case OP_PXCK: { const int x = useg(8, 0, 0); raw(cb(8, false, x)); mem(0, true, 3, x, 0); mem(0, true, 2, 3, offsetof(Class, proxy_of)); raw(cb(8, true, 2)); return; }
     case OP_HOT: case OP_ABORTCK: if (op == OP_ABORTCK || b) { mem(2, true, 0, TH, op == OP_HOT ? TOFF(pend) : TOFF(aborting)); raw(cb(4, true, 0)); } return;
+    case OP_DCINIT: mem(0, true, 2, TH, TOFF(dom)); raw(cb(8, true, 2)); movp(1, &((Class *)q->p)->init); w(0x08dffc20u); w(0x7100081fu); raw(bc(NE)); return;
     case OP_CINIT: if (atomic_load(&((Class *)q->p)->init) != 2) { movp(1, &((Class *)q->p)->init); w(0x08dffc20u); w(0x7100081fu); raw(bc(NE)); } return; // ldarb w0, [x1]; cmp w0, #2
     case OP_BR: { const u32 to = (u32)((const Ins *)q->p - I); if (to != k + 1) jump_to(jmp(), to); return; }
     case OP_BT4: case OP_BF4: case OP_BT8: case OP_BF8: { const int z = op >= OP_BT8 ? 8 : 4; jump_to(cb(z, op == OP_BT4 || op == OP_BT8, useg(z, a, 0)), (u32)((const Ins *)q->p - I)); return; }

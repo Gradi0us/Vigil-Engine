@@ -5,6 +5,8 @@
 // Lời gọi không ảo vào phương thức của lớp MarshalByRefObject thì đi qua OP_PXCK ở đầu phương thức. Kiểm tra đó chỉ được dịch khi px_mode bật,
 // tức khi có assembly nhắc tới remoting; chương trình thường không tốn gì.
 #include "clr.h"
+#include <dirent.h>
+#include <strings.h>
 
 extern void cls_ready(Class *c); extern bool val_from_obj(ClrThread *t, Class *c, Object *v, void *out); extern Object *clr_box_at(ClrThread *t, Class *p, const void *v);
 bool px_mode;
@@ -58,9 +60,15 @@ Object *px_new(ClrThread *t, Class *c) { // new trên lớp MarshalByRefObject: 
     return obj_new(t, c);
 }
 
+// trường của đối tượng ở xa: qua TransparentProxy.LoadRemoteFieldNew và StoreRemoteField. tmp là đối tượng thường của đúng lớp, chỉ dùng để chở giá trị
+Object *px_load(ClrThread *t, Object *o, Field *f, bool get) {
+    Object *volatile p = o; cls_ready(f->cls); te(t); Object *volatile x = gc_alloc_slow(t, f->cls, f->cls->size); if (!get) return x;
+    Object *v = NULL; clr_invoke(t, cls_method(tpc, "LoadRemoteFieldNew", 2), (u64[]){ (u64)p, (u64)f->cls, (u64)f }, &v); u8 *at = (u8 *)(Object *)x + OBJ_HDR + f->offset; if (f->type->st == S_REF) *(Object **)at = v; else if (v && !val_from_obj(t, f->type, v, at)) throw_cast(t, v->cls, f->type); return x;
+}
+void px_store(ClrThread *t, Object *o, Field *f, Object *tmp) { Object *volatile p = o, *volatile v = clr_box_at(t, f->type, (u8 *)tmp + OBJ_HDR + f->offset); clr_invoke(t, cls_method(tpc, "StoreRemoteField", 3), (u64[]){ (u64)p, (u64)f->cls, (u64)f, (u64)v }, NULL); }
 IC(px_get) { // RealProxy.InternalGetTransparentProxy(className)
     Object *volatile rp = A(Object *, 0); Object *ty = FLD(rp, fld_off(((Object *)rp)->cls, "class_to_proxy"), Object *); Class *T = ty ? type_class(ty) : NULL; if (!T) throw_argnull(t, "classToProxy"); cls_layout(T); px_mode = true;
-    Class *p = px_class(t, T); Object *volatile o = obj_new(t, p); FLD(o, off_rp, Object *) = rp; Class *ti = cls_get("System.Runtime.Remoting", "IRemotingTypeInfo"); FLD(o, off_custom, u8) = cls_isinst(((Object *)rp)->cls, ti); RET(Object *, o);
+    Class *p = px_class(t, T); Object *volatile o = obj_new(t, p); FLD(o, off_rp, Object *) = rp; if (!T->px_rc) { u64 *q = perm(48); q[2] = (u64)(T->is_iface ? mbr : T); T->px_rc = q; } FLD(o, fld_off(tpc, "_class"), u64 *) = T->px_rc; Class *ti = cls_get("System.Runtime.Remoting", "IRemotingTypeInfo"); FLD(o, off_custom, u8) = cls_isinst(((Object *)rp)->cls, ti); RET(Object *, o);
 }
 IC(px_type) { Object *o = A(Object *, 0); RET(Object *, o ? type_object(t, o->cls->proxy_of ? o->cls->proxy_of : o->cls) : NULL); }
 IC(px_is) { Object *o = A(Object *, 0); RET(i32, o && o->cls->proxy_of); }
@@ -78,4 +86,62 @@ IC(px_enable) { Object *ty = A(Object *, 0); Class *c = type_class(ty); c->px_ac
 const IcEnt ic_remote[] = {
     { "System.Runtime.Remoting.Proxies.RealProxy::InternalGetTransparentProxy", px_get }, { "System.Runtime.Remoting.Proxies.RealProxy::InternalGetProxyType", px_type }, { RM("IsTransparentProxy"), px_is }, { RM("InternalExecute"), px_exec }, { RM("GetVirtualMethod"), px_virt },
     { "System.Runtime.Remoting.Activation.ActivationServices::EnableProxyActivation", px_enable },
+    { NULL, NULL } };
+
+// ---- AppDomain ----
+// mscorlib dùng chung cho mọi domain nhưng trường tĩnh thì riêng: domain phụ có bản sao của Class chỉ để giữ vùng tĩnh và trạng thái cctor (dom_class). Các assembly khác
+// được nạp lại thành Image mới cho từng domain nên tự tách nhau. Mã đã dịch chỉ biết đường này khi px_dom bật từ đầu: xem px_startup.
+bool px_dom; static Dom *doms; static int ndom; static pthread_mutex_t dom_m = PTHREAD_MUTEX_INITIALIZER; static Object *ad0;
+bool dom_neutral(Class *c) {
+    if (!px_dom) return false; if (c->neu) return c->neu == 1; bool y = c->im && c->im->corlib && c->kind <= K_INST; if (y && c->kind == K_INST) for (u32 i = 0; i < c->ngargs && y; i++) { Class *e = c->gargs[i]; while (e->kind >= K_SZARRAY && e->kind <= K_BYREF) e = e->elem; y = e->kind <= K_INST && dom_neutral(e); } c->neu = y ? 1 : 2; return y;
+}
+Class *dom_class(Dom *d, Class *c) {
+    LOCKED(); if (d->n * 2 >= d->mask) { const u32 q = d->mask ? d->mask * 2 + 1 : 255; Class **k = calloc(q + 1, 8), **v = calloc(q + 1, 8); for (u32 i = 0; d->mask && i <= d->mask; i++) if (d->k[i]) { u32 x = (u32)((u64)d->k[i] >> 4) * 0x9e3779b1u & q; while (k[x]) x = (x + 1) & q; k[x] = d->k[i]; v[x] = d->v[i]; } d->k = k; d->v = v; d->mask = q; } // bảng cũ bỏ lại: đọc luôn giữ khoá nên cũng không ai cần
+    u32 x = (u32)((u64)c >> 4) * 0x9e3779b1u & d->mask; while (d->k[x] && d->k[x] != c) x = (x + 1) & d->mask;
+    if (!d->k[x]) {
+        cls_members(c); cls_statics(c); Class *n = perm(sizeof *n); *n = *c; n->init = n->has_cctor ? 0 : 2; n->init_owner = 0; n->init_exc = NULL; n->shadow = true; n->next_static = NULL; extern void static_link(Class *);
+        if (c->statics_size) { n->statics = perm(c->statics_size); if (c == K.string) memcpy(n->statics, c->statics, c->statics_size); static_link(n); } d->v[x] = n; d->k[x] = c; d->n++;
+    }
+    Class *r = d->v[x]; UNLOCK(); return r;
+}
+int dom_cur(void) { return clr_self && clr_self->dom ? clr_self->dom->id : 0; }
+Dom *clr_doms(void); Dom *clr_doms(void) { return doms; }
+static Dom *dom_id(int id) { for (Dom *d = doms; d; d = d->next) if (d->id == id) return d; return NULL; }
+static Dom *dom_of(ClrThread *t, Object *ad) { if (!ad) return t->dom; Dom *d = FLD(ad, fld_off(K.appdomain, "_mono_app_domain"), Dom *); return d; }
+void dom_boot(Object *ad); void dom_boot(Object *ad) { ad0 = ad; gc_root(&ad0); }
+Object *dom_ad(ClrThread *t); Object *dom_ad(ClrThread *t) { return t->dom ? t->dom->ad : ad0; }
+static _Noreturn void unloaded(ClrThread *t) { clr_throw_new(t, "System", "AppDomainUnloadedException", "Attempted to access an unloaded AppDomain."); }
+static void enter(ClrThread *t, Dom *d, void *r) { if (d && d->dead) unloaded(t); Object *old = dom_ad(t); t->dom = d; RET(Object *, old); }
+extern const char *image_app_dir(void); extern Image *image_peek(const char *path);
+void px_startup(Image *im); void px_startup(Image *im) { // gọi trước khi chạy dòng mã .NET đầu tiên: chương trình hay thư viện cạnh nó có tạo AppDomain không
+    const char *e = getenv("VIGIL_CLR_DOMAINS"); if (e) px_mode = *e == '1'; (void)im;
+    if (!px_mode && !e) { const char *dir = image_app_dir(); DIR *g = *dir ? opendir(dir) : NULL; int left = 200; if (g) { for (struct dirent *f; !px_mode && left && (f = readdir(g));) { const char *x = strrchr(f->d_name, '.'); if (!x || strcasecmp(x, ".dll")) continue; left--; char p[2048]; snprintf(p, sizeof p, "%s/%s", dir, f->d_name); image_peek(p); } closedir(g); } }
+    px_dom = px_mode;
+}
+IC(dm_create) {
+    String *volatile name = A(String *, 0); Object *volatile info = A(Object *, 1); if (!px_dom) clr_unsupported("AppDomain.CreateDomain gọi từ thư viện nạp muộn");
+    Dom *d = perm(sizeof *d); Object *volatile ad = obj_new(t, K.appdomain); FLD(ad, fld_off(K.appdomain, "_mono_app_domain"), Dom *) = d; d->ad = ad; d->setup = info; d->name = str_c(name); gc_root(&d->ad); gc_root(&d->setup); gc_root(&d->data);
+    char *base = NULL, *bin = NULL; if (info) { Class *c = ((Object *)info)->cls; base = str_c(FLD(info, fld_off(c, "application_base"), String *)); bin = str_c(FLD(info, fld_off(c, "private_bin_path"), String *)); }
+    if (base) { char h[4096]; if (!strncasecmp(base, "file:///", 8)) memmove(base, base + 8, strlen(base) - 7); if (path_host(base, h, sizeof h)) { size_t n = strlen(h); while (n > 1 && h[n - 1] == '/') h[--n] = 0; d->dirs[d->ndirs++] = perm_str(h); } if (bin) for (char *q = bin, *e; *q && d->ndirs < 8; q = *e ? e + 1 : e) { for (e = q; *e && *e != ';'; e++); char w[2048]; snprintf(w, sizeof w, (*q && q[1] == ':') ? "%.0s%.*s" : "%s\\%.*s", base, (int)(e - q), q); if (e > q && path_host(w, h, sizeof h)) d->dirs[d->ndirs++] = perm_str(h); } } free(base); free(bin);
+    pthread_mutex_lock(&dom_m); d->id = ++ndom + 1; Dom **p = &doms; while (*p) p = &(*p)->next; __atomic_store_n(p, d, __ATOMIC_RELEASE); pthread_mutex_unlock(&dom_m); RET(Object *, ad);
+}
+IC(dm_cur) { RET(Object *, dom_ad(t)); } IC(dm_root) { RET(Object *, ad0); }
+IC(dm_set) { Object *o = A(Object *, 0); enter(t, dom_of(t, o), r); }
+IC(dm_setid) { const i32 id = A(i32, 0); Dom *d = dom_id(id); if (id > 1 && !d) unloaded(t); enter(t, d, r); }
+IC(dm_push) { Object *o = A(Object *, 0); Dom *d = dom_of(t, o); if (d && d->dead) unloaded(t); } IC(dm_pushid) { const i32 id = A(i32, 0); Dom *d = dom_id(id); if (id > 1 && (!d || d->dead)) unloaded(t); } IC(dm_pop) { (void)a; }
+IC(dm_id) { RET(i32, t->dom ? t->dom->id : 1); }
+IC(dm_fin) { Dom *d = dom_id(A(i32, 0)); RET(i32, d && (d->dead || d->unloading)); }
+IC(dm_guid) { static Object *g; LOCKED(); if (!g) { g = A(Object *, 0); gc_root(&g); } UNLOCK(); RET(Object *, g); }
+IC(dm_unload) {
+    const i32 id = A(i32, 0); Dom *d = dom_id(id); if (!d) clr_throw_new(t, "System", "CannotUnloadAppDomainException", "The default appdomain can not be unloaded."); if (d->dead || d->unloading) unloaded(t); d->unloading = true;
+    Dom *const back = t->dom; t->dom = d; Object *e = clr_invoke_catch(t, cls_method(K.appdomain, "DoDomainUnload", 0), (u64[]){ (u64)d->ad }, NULL); t->dom = back; (void)e;
+    extern void clr_abort_domain(ClrThread *t, Dom *d); clr_abort_domain(t, d);
+    d->dead = true; extern Class *clr_static_list(void); LOCKED(); for (Class *c = clr_static_list(); c; c = c->next_static) if (c->im && !c->im->corlib && c->im->dom == d->id) c->nsrefs = 0; for (u32 i = 0; d->mask && i <= d->mask; i++) if (d->k[i]) d->v[i]->nsrefs = 0; UNLOCK(); d->data = NULL; if (back == d) unloaded(t);
+}
+IC(dm_name) { Dom *d = dom_of(t, A(Object *, 0)); extern void ad_name0(ClrThread *, u8 *, void *); if (!d) { ad_name0(t, a, r); return; } RET(String *, str_utf8(t, d->name)); }
+#define AD(n) "System.AppDomain::" n
+const IcEnt ic_domain[] = {
+    { "System.Runtime.Remoting.Contexts.Context::RegisterContext", dm_pop }, { "System.Runtime.Remoting.Contexts.Context::ReleaseContext", dm_pop },
+    { AD("createDomain"), dm_create }, { AD("getCurDomain"), dm_cur }, { AD("getRootDomain"), dm_root }, { AD("InternalSetDomain"), dm_set }, { AD("InternalSetDomainByID"), dm_setid }, { AD("InternalPushDomainRef"), dm_push }, { AD("InternalPushDomainRefByID"), dm_pushid }, { AD("InternalPopDomainRef"), dm_pop },
+    { AD("InternalIsFinalizingForUnload"), dm_fin }, { AD("InternalGetProcessGuid"), dm_guid }, { AD("InternalUnload"), dm_unload }, { AD("getFriendlyName"), dm_name }, { "System.Threading.Thread::GetDomainID", dm_id },
     { NULL, NULL } };

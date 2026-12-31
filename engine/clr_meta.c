@@ -156,7 +156,7 @@ void image_link(Image *im); void image_link(Image *im) { Image **p = &clr_images
 Image *image_open(const char *path, bool quiet) {
     char real[4096];
     if (!realpath(path, real)) return NULL;
-    for (Image *i = clr_images; i; i = i->next) if (!i->from_bytes && !strcmp(i->path, real)) return i;
+    for (Image *i = clr_images; i; i = i->next) if (!i->from_bytes && (i->corlib || i->dom == dom_cur()) && !strcmp(i->path, real)) return i;
     const int fd = open(real, O_RDONLY | O_CLOEXEC); struct stat st;
     if (fd < 0) return NULL;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0x200) { close(fd); return NULL; }
@@ -165,7 +165,7 @@ Image *image_open(const char *path, bool quiet) {
     Image *im = perm(sizeof *im);
     im->file = m; im->file_size = (size_t)st.st_size; snprintf(im->path, sizeof im->path, "%s", real);
     if (!image_parse(im, quiet)) { munmap(m, (size_t)st.st_size + 64); return NULL; }
-    px_scan(im); image_link(im);
+    im->dom = dom_cur(); px_scan(im); image_link(im);
     if (clr_trace) fprintf(stderr, "vigil-clr: nạp %s\n", real);
     return im;
 }
@@ -173,7 +173,7 @@ Image *image_from_bytes(const u8 *data, size_t n) {
     Image *im = perm(sizeof *im); u8 *d = malloc(n + 64); memcpy(d, data, n); memset(d + n, 0, 64);
     im->file = d; im->file_size = n; im->from_bytes = true;
     if (!image_parse(im, true)) { free(d); return NULL; }
-    px_scan(im); image_link(im);
+    im->dom = dom_cur(); px_scan(im); image_link(im);
     return im;
 }
 static bool try_file(Image **out, const char *fmt, ...) {
@@ -200,9 +200,14 @@ static void find_dirs(void) {
     }
     if (path_host("C:\\windows\\mono\\mono-2.0\\lib\\mono", h, sizeof h)) snprintf(mono_dir, sizeof mono_dir, "%s", h);
 }
+const char *image_app_dir(void); const char *image_app_dir(void) { find_dirs(); return app_dir; }
+Image *image_peek(const char *path); Image *image_peek(const char *path) { // chỉ dò xem có dùng remoting không, không nạp
+    const int fd = open(path, O_RDONLY | O_CLOEXEC); struct stat st; if (fd < 0) return NULL; if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0x200) { close(fd); return NULL; } void *m = mmap(NULL, (size_t)st.st_size + 64, PROT_READ, MAP_PRIVATE, fd, 0); close(fd); if (m == MAP_FAILED) return NULL;
+    Image *im = calloc(1, sizeof *im); im->file = m; im->file_size = (size_t)st.st_size; if (image_parse(im, true) && im->name && *im->name) px_scan(im); munmap(m, (size_t)st.st_size + 64); free(im); return NULL;
+}
 Image *image_by_name(const char *name, Image *asker) {
     char p[2048], file[600]; Image *im = NULL;
-    for (Image *i = clr_images; i; i = i->next) if (!strcasecmp(i->name, name)) return i;
+    for (Image *i = clr_images; i; i = i->next) if ((i->corlib || i->dom == dom_cur()) && !strcasecmp(i->name, name)) return i;
     if (strlen(name) > 250 || strpbrk(name, "/\\")) return NULL;
     find_dirs();
     snprintf(p, sizeof p, "%.1000s/gac/%s", mono_dir, name); struct stat st;
@@ -217,8 +222,8 @@ Image *image_by_name(const char *name, Image *asker) {
             snprintf(p, sizeof p, "%.1000s/gac/%s", mono_dir, name); DIR *g = opendir(p);
             if (g) { for (struct dirent *e; (e = readdir(g));) if (e->d_name[0] != '.' && try_file(&im, "%s/%s/%s", p, e->d_name, file)) { closedir(g); return im; } closedir(g); }
         } else {
-            char dirs[3][1024]; int nd = 0;
-            snprintf(dirs[nd++], 1024, "%s", app_dir);
+            char dirs[12][1024]; int nd = 0;
+            const Dom *dm = clr_self ? clr_self->dom : NULL; if (dm && dm->ndirs) for (int i = 0; i < dm->ndirs; i++) snprintf(dirs[nd++], 1024, "%s", dm->dirs[i]); else snprintf(dirs[nd++], 1024, "%s", app_dir);
             if (asker && !asker->from_bytes) { snprintf(dirs[nd], 1024, "%s", asker->path); char *s = strrchr(dirs[nd], '/'); if (s) { *s = 0; if (strncmp(dirs[nd], mono_dir, strlen(mono_dir)) && strcmp(dirs[nd], app_dir)) nd++; } }
             for (int i = 0; i < nd; i++) for (int e = 0; e < 2; e++) {
                 snprintf(file, sizeof file, "%s.%s", name, e ? "exe" : "dll");

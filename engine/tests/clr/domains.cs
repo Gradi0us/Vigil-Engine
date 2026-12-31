@@ -1,0 +1,14 @@
+// AppDomain phụ: trường tĩnh tách riêng, gọi qua proxy, tuần tự hoá tham số, ngoại lệ, sự kiện, gỡ domain.
+using System; using System.Reflection; using System.Collections.Generic; using System.Threading;
+public class Plug : MarshalByRefObject { public static int Count; int n; public Plug() { Count++; } public int Hit(int x) { n += x; Count++; return n; } public string Where() { return AppDomain.CurrentDomain.FriendlyName + " " + Count + " " + AppDomain.CurrentDomain.GetData("k"); } public Data Echo(Data d) { d.S += "!"; d.L.Add(3); return d; } public void Boom() { throw new InvalidOperationException("ở domain kia"); } public Plug Peer() { return new Plug(); } public event EventHandler Ev; public void Fire() { if (Ev != null) Ev(this, EventArgs.Empty); } public override object InitializeLifetimeService() { return null; } public bool Ref(ref int a, out string s) { a *= 2; s = "out" + a; return true; } }
+[Serializable] public class Data { public string S; public List<int> L = new List<int> { 1, 2 }; }
+class P { static int st = 1; static void InDom() { st++; Console.WriteLine("cb " + AppDomain.CurrentDomain.FriendlyName + " st=" + st + " " + AppDomain.CurrentDomain.IsDefaultAppDomain()); }
+ static void Main() { st = 10; Plug.Count = 100; Console.WriteLine(AppDomain.CurrentDomain.IsDefaultAppDomain());
+  var ad = AppDomain.CreateDomain("con"); Console.WriteLine(ad.FriendlyName + " " + ad.IsDefaultAppDomain()); ad.SetData("k", "giá trị"); Console.WriteLine(ad.GetData("k"));
+  ad.DoCallBack(InDom); ad.DoCallBack(InDom); Console.WriteLine("st " + st);
+  var p = (Plug)ad.CreateInstanceAndUnwrap(typeof(Plug).Assembly.FullName, "Plug"); Console.WriteLine(System.Runtime.Remoting.RemotingServices.IsTransparentProxy(p)); Console.WriteLine(p.Hit(5) + " " + p.Hit(6)); Console.WriteLine(p.Where()); Console.WriteLine("Count " + Plug.Count);
+  var d = new Data { S = "a" }; var e = p.Echo(d); Console.WriteLine(d.S + d.L.Count + " " + e.S + e.L.Count); try { p.Boom(); } catch (InvalidOperationException x) { Console.WriteLine("bắt " + x.Message); } var q = p.Peer(); Console.WriteLine(q.Hit(1) + " " + q.Where()); int a = 21; string s; p.Ref(ref a, out s); Console.WriteLine(a + s);
+  Console.WriteLine(ad.GetAssemblies().Length > 0); var t = new Thread(() => Console.WriteLine("luồng " + p.Hit(1))); t.Start(); t.Join();
+  ad.DomainUnload += Un; AppDomain.Unload(ad); try { p.Hit(1); } catch (AppDomainUnloadedException) { Console.WriteLine("đã gỡ"); } Console.WriteLine(AppDomain.CurrentDomain.FriendlyName.Length > 0);
+  for (int i = 0; i < 3; i++) { var b = AppDomain.CreateDomain("b" + i, null, new AppDomainSetup { ApplicationBase = AppDomain.CurrentDomain.BaseDirectory }); b.DoCallBack(InDom); AppDomain.Unload(b); } }
+ static void Un(object o, EventArgs e) { Console.WriteLine("unload " + AppDomain.CurrentDomain.FriendlyName); } }

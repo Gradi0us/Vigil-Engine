@@ -178,13 +178,13 @@ ClrThread *clr_attach(Cpu *c) { // luồng Windows gọi vào .NET lần đầu
     if (clr_self) return clr_self;
     ClrThread *t = thread_make(c, 16 << 20); Object *volatile in = ithread_new(t); FLD(in, off_state, u32) = t->main ? 0 : TS_BACKGROUND; Object *th = obj_new(t, K.thread); FLD(th, off_internal, Object *) = in; thread_bind(t, th, in); return t;
 }
-typedef struct { Object *th, *in, *start; u64 h; Object *arg; i32 stack; bool fg; } Start;
+typedef struct { Object *th, *in, *start; u64 h; Object *arg; i32 stack; bool fg; Dom *dom; } Start;
 static void thread_over(ClrThread *t);
 static pthread_key_t exit_key; static void on_exit_key(void *p) { ClrThread *t = p; if (clr_self != t || !t) return; if (atomic_load(&t->native)) gc_enter(t); thread_over(t); } // ExitThread giữa chừng
 static void run_thread(void *p) {
     static pthread_once_t once = PTHREAD_ONCE_INIT; extern void clr_mk_exit_key(void); pthread_once(&once, clr_mk_exit_key);
     Start *s = p; ClrThread *t = thread_make(&self->cpu, s->stack > (16 << 20) ? (u64)s->stack : 16 << 20);
-    Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; thread_bind(t, s->th, in); t->fg = fg; if (FLD(in, off_apart, u8) == 2) FLD(in, off_apart, u8) = 1; pthread_setspecific(exit_key, t); gch_free(s->h); free(s);
+    Object *volatile start = s->start, *volatile arg = s->arg; Object *in = s->in; bool fg = s->fg; t->dom = t->home = s->dom; thread_bind(t, s->th, in); t->fg = fg; if (FLD(in, off_apart, u8) == 2) FLD(in, off_apart, u8) = 1; pthread_setspecific(exit_key, t); gch_free(s->h); free(s);
     Class *c = start->cls; mth_sig(c->invoke);
     Object *x = FLD(in, off_state, u32) & 128 ? NULL : clr_invoke_catch(t, c->invoke, (u64[]){ (u64)start, (u64)arg }, NULL);
     if (x) { if (strcmp(x->cls->name, "ThreadAbortException")) clr_unhandled(t, x); }
@@ -342,12 +342,13 @@ IC(gc_allocd) { RET(i64, gc_total()); }
 IC(gc_total_) { if (A(i32, 0)) gc_collect(t); RET(i64, gc_total()); }
 extern _Atomic u32 gc_fin_pending; extern Object *gc_next_final(void); extern void gc_unfinalizable(Object *); extern void gc_finalizable(Object *);
 static pthread_mutex_t fin_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t fin_cv = PTHREAD_COND_INITIALIZER, fin_done = PTHREAD_COND_INITIALIZER; static u32 fin_req, fin_ack; static bool fin_on, fin_busy;
+extern Dom *clr_doms(void);
 static void fin_loop(void *x) {
     (void)x; ClrThread *t = clr_attach(&self->cpu); Method *f = cls_method(K.object, "Finalize", 0);
     for (;;) {
         gc_leave(t); pthread_mutex_lock(&fin_m); while (fin_req == fin_ack) { fin_busy = false; pthread_cond_broadcast(&fin_done); pthread_cond_wait(&fin_cv, &fin_m); } fin_ack = fin_req; fin_busy = true; pthread_mutex_unlock(&fin_m); gc_enter(t);
         atomic_store(&gc_fin_pending, 0);
-        for (Object *volatile o; (o = gc_next_final());) { Method *m = vt_find(o->cls, f); if (m && m->cls != K.object) { Object *e = clr_invoke_catch(t, m, (u64[]){ (u64)o }, NULL); if (e && strcmp(e->cls->name, "ThreadAbortException")) clr_unhandled(t, e); atomic_store(&t->aborting, 0); atomic_fetch_and(&t->pend, ~1u); } }
+        for (Object *volatile o; (o = gc_next_final());) { Method *m = vt_find(o->cls, f); if (m && m->cls != K.object) { for (Dom *dd = clr_doms(); (t->dom = dd) && dd->id != (o->cls->im ? o->cls->im->dom : 0);) dd = dd->next; if (t->dom && t->dom->dead) { t->dom = NULL; continue; } Object *e = clr_invoke_catch(t, m, (u64[]){ (u64)o }, NULL); t->dom = NULL; if (e && strcmp(e->cls->name, "ThreadAbortException")) clr_unhandled(t, e); atomic_store(&t->aborting, 0); atomic_fetch_and(&t->pend, ~1u); } }
     }
 }
 void clr_fin_wake(void); void clr_fin_wake(void) { pthread_mutex_lock(&fin_m); fin_req++; const bool start = !fin_on; fin_on = true; fin_busy = true; pthread_cond_signal(&fin_cv); pthread_mutex_unlock(&fin_m); if (start) thread_start_host(fin_loop, NULL); }
@@ -388,7 +389,7 @@ IC(th_start) {
     Object *th = A(Object *, 0), *d = A(Object *, 1); if (!FLD(th, off_internal, Object *)) { Object *i = ithread_new(t); FLD(th, off_internal, Object *) = i; }
     Object *in = FLD(th, off_internal, Object *); if (!(ist(in) & TS_UNSTARTED)) clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread is running or terminated; it cannot restart.");
     Start *s = calloc(1, sizeof *s); Array *k = arr_new(t, K.a_object, 4); Object *arg = FLD(th, fld_off(K.thread, "m_ThreadStartArg"), Object *); ARR(k, Object *)[3] = arg; s->arg = arg; ARR(k, Object *)[0] = th; ARR(k, Object *)[1] = in; ARR(k, Object *)[2] = d;
-    s->th = th; s->in = in; s->start = d; s->h = gch_new(&k->o, 2); s->stack = FLD(in, fld_off(K.ithread, "stack_size"), i32); s->fg = !(ist(in) & TS_BACKGROUND);
+    s->th = th; s->in = in; s->start = d; s->h = gch_new(&k->o, 2); s->stack = FLD(in, fld_off(K.ithread, "stack_size"), i32); s->fg = !(ist(in) & TS_BACKGROUND); s->dom = t->dom;
     pthread_mutex_lock(&join_lock); FLD(in, off_state, u32) &= ~(u32)TS_UNSTARTED; pthread_mutex_unlock(&join_lock); if (s->fg) atomic_fetch_add(&foreground, 1);
     if (!thread_start_host(run_thread, s)) { if (s->fg) atomic_fetch_sub(&foreground, 1); clr_throw_new(t, "System", "OutOfMemoryException", "Failed to create a thread."); }
     RET(i32, 1);
@@ -408,7 +409,7 @@ IC(th_sleep) {
 static void kick(ClrThread *t, Object *volatile in, int tries, u32 want);
 IC(th_interrupt) { Object *in = FLD(A(Object *, 0), off_internal, Object *); ClrThread *x = in ? FLD(in, off_ithread, ClrThread *) : NULL; if (!x) return; atomic_store(&x->interrupted, true); if (x != t) kick(t, in, 6, 0); }
 IC(th_yield) { RET(i32, sched_yield() == 0); }
-IC(th_domid) { RET(i32, 1); }
+
 IC(th_getname) { Object *in = A(Object *, 0); const u16 *p = FLD(in, fld_off(K.ithread, "name_chars"), u16 *); RET(String *, p ? str_u16(t, p, FLD(in, fld_off(K.ithread, "name_length"), i32)) : NULL); }
 IC(th_setname) { Object *in = A(Object *, 0); if (FLD(in, fld_off(K.ithread, "name_chars"), u16 *) && !FLD(in, off_pool, u8)) clr_throw_new(t, "System", "InvalidOperationException", "This property has already been set and cannot be modified."); const u16 *p = A(u16 *, 1); const i32 n = A(i32, 2); u16 *c = NULL; if (p) { c = malloc(2 * (size_t)n + 2); memcpy(c, p, 2 * (size_t)n); c[n] = 0; } free(FLD(in, fld_off(K.ithread, "name_chars"), u16 *)); FLD(in, fld_off(K.ithread, "name_chars"), u16 *) = c; FLD(in, fld_off(K.ithread, "name_length"), i32) = n; }
 IC(th_getstate) { RET(u32, ist(A(Object *, 0))); }
@@ -441,6 +442,13 @@ static void kick(ClrThread *t, Object *volatile in, int tries, u32 want) { // đ
         gc_leave(t); usleep(i < 5 ? 200 : 2000); gc_enter(t);
     }
     if (h) WIN("kernel32", CloseHandle, h);
+}
+void clr_abort_domain(ClrThread *t, Dom *d); void clr_abort_domain(ClrThread *t, Dom *d) { // AppDomain.Unload: huỷ các luồng sinh ra trong domain rồi chờ
+    for (int turn = 0; turn < 100; turn++) {
+        Object *volatile in = NULL; pthread_mutex_lock(&join_lock); for (ClrThread *x = clr_threads; x; x = x->next) if (x != t && x->home == d && x->internal && !(ist(x->internal) & TS_STOPPED)) { in = x->internal; if (!atomic_load(&x->aborting)) { FLD(in, off_state, u32) |= 128; atomic_fetch_or(&x->pend, 1); } break; } pthread_mutex_unlock(&join_lock);
+        if (!in) return; kick(t, in, 5, 1); struct timespec until; deadline(&until, 100); gc_leave(t); pthread_mutex_lock(&join_lock); while (!(ist(in) & TS_STOPPED)) if (pthread_cond_timedwait(&join_cv, &join_lock, &until)) break; pthread_mutex_unlock(&join_lock); gc_enter(t);
+    }
+    d->unloading = false; clr_throw_new(t, "System", "CannotUnloadAppDomainException", "Error while unloading appdomain.");
 }
 IC(th_abort) {
     Object *volatile in = A(Object *, 0), *volatile st = A(Object *, 1); if (!in) return; pthread_mutex_lock(&join_lock);
@@ -488,7 +496,8 @@ static void tp_kick(void) { // giữ tp_m; nhả ra khi về
     pthread_mutex_unlock(&tp_m); if (start) thread_start_host(tp_work, NULL); if (gate) thread_start_host(tp_gate_loop, NULL);
 }
 void tp_run(void (*fn)(ClrThread *, void *), void *arg); void tp_run(void (*fn)(ClrThread *, void *), void *arg) { TpJob *j = calloc(1, sizeof *j); j->fn = fn; j->arg = arg; pthread_mutex_lock(&tp_m); *tp_tail = j; tp_tail = &j->next; tp_kick(); }
-IC(tp_request) { pthread_mutex_lock(&tp_m); tp_want++; tp_kick(); RET(i32, 1); }
+static void tp_dom_job(ClrThread *t, void *arg) { static Method *cb; if (!cb) cb = cls_method(cls_get("System.Threading", "_ThreadPoolWaitCallback"), "PerformWaitCallback", 0); Dom *d = arg; if (d->dead) return; t->dom = d; u64 v = 0; Object *e = clr_invoke_catch(t, cb, NULL, &v); if (e && strcmp(e->cls->name, "ThreadAbortException")) clr_unhandled(t, e); atomic_store(&t->aborting, 0); t->dom = NULL; }
+IC(tp_request) { if (t->dom) { tp_run(tp_dom_job, t->dom); RET(i32, 1); return; } pthread_mutex_lock(&tp_m); tp_want++; tp_kick(); RET(i32, 1); }
 IC(tp_getmin) { *A(i32 *, 0) = tp_min; *A(i32 *, 1) = tp_iomin; } IC(tp_getmax) { *A(i32 *, 0) = tp_max; *A(i32 *, 1) = tp_iomax; }
 IC(tp_setmin) { const i32 w = A(i32, 0), i = A(i32, 1); if (w <= 0 || w > tp_max || i <= 0 || i > tp_iomax) { RET(i32, 0); return; } tp_min = w; tp_iomin = i; RET(i32, 1); }
 IC(tp_setmax) { const i32 w = A(i32, 0), i = A(i32, 1); const i32 nc = (i32)sysconf(_SC_NPROCESSORS_ONLN); if (w < tp_min || w < nc || i < tp_iomin || i < nc) { RET(i32, 0); return; } tp_max = w > 32767 ? 32767 : w; tp_iomax = i > 1000 ? 1000 : i; RET(i32, 1); }
@@ -537,20 +546,20 @@ IC(en_gac) { RET(String *, str_utf8(t, "C:\\windows\\mono\\mono-2.0\\lib\\mono\\
 IC(en_home) { u16 b[300]; a2w("USERPROFILE", -1, b, 300); u16 o[300]; const u32 n = (u32)WIN("kernel32", GetEnvironmentVariableW, (u64)b, (u64)o, 300); RET(String *, str_u16(t, o, (i32)n)); }
 IC(dt_now) { u64 ft = 0; WIN("kernel32", GetSystemTimeAsFileTime, (u64)&ft); RET(i64, (i64)ft); }
 IC(pid_) { RET(i32, (i32)WIN("kernel32", GetCurrentProcessId, 0)); }
-IC(ad_cur) { RET(Object *, domain); }
 static char *exe_dir(char *b, size_t n) { snprintf(b, n, "%s", main_module->path); char *s = strrchr(b, '\\'); if (s) s[1] = 0; return b; }
+static Dom *ad_dom(Object *ad) { return ad ? FLD(ad, fld_off(K.appdomain, "_mono_app_domain"), Dom *) : NULL; }
 IC(ad_setup) {
+    { Dom *d = ad_dom(A(Object *, 0)); if (d) { RET(Object *, d->setup); return; } }
     if (!dom_setup) {
         Class *c = cls_get("System", "AppDomainSetup"); Object *volatile o = obj_new(t, c); char b[1100]; String *s = str_utf8(t, exe_dir(b, sizeof b)); FLD(o, fld_off(c, "application_base"), String *) = s; snprintf(b, sizeof b, "%s.config", main_module->path); s = str_utf8(t, b); FLD(o, fld_off(c, "configuration_file"), String *) = s;
         const char *n = strrchr(main_module->path, '\\'); s = str_utf8(t, n ? n + 1 : main_module->path); FLD(o, fld_off(c, "application_name"), String *) = s; dom_setup = o; gc_root(&dom_setup);
     }
     RET(Object *, dom_setup);
 }
-IC(ad_name) { const char *n = strrchr(main_module->path, '\\'); RET(String *, str_utf8(t, n ? n + 1 : main_module->path)); }
-static i32 data_at(String *k) { if (dom_data) for (i32 i = 0; i < dom_data->len; i += 2) { String *s = ARR(dom_data, String *)[i]; if (s && s->len == k->len && !memcmp(s->ch, k->ch, 2 * (size_t)k->len)) return i; } return -1; }
-IC(ad_get) { String *k = A(String *, 1); char *n = str_c(k); Object *v = NULL; const i32 i = data_at(k); if (i >= 0) v = ARR(dom_data, Object *)[i + 1]; else if (!strcmp(n, "APPBASE")) { char b[1100]; v = &str_utf8(t, exe_dir(b, sizeof b))->o; } else if (!strcmp(n, "APP_CONFIG_FILE")) { char b[1100]; snprintf(b, sizeof b, "%s.config", main_module->path); v = &str_utf8(t, b)->o; } free(n); RET(Object *, v); }
-IC(ad_set) { String *volatile k = A(String *, 1); Object *volatile v = A(Object *, 2); i32 i = data_at(k); if (i < 0) { const i32 n = dom_data ? dom_data->len : 0; Array *x = arr_new(t, K.a_object, n + 2); if (n) memcpy(x->data, dom_data->data, 8 * (size_t)n); if (!dom_data) gc_root(&dom_data); dom_data = x; i = n; ARR(x, String *)[i] = k; } ARR(dom_data, Object *)[i + 1] = v; }
-IC(ad_guid) { RET(String *, A(String *, 0)); }
+void ad_name0(ClrThread *t, u8 *a, void *r); void ad_name0(ClrThread *t, u8 *a, void *r) { (void)a; const char *n = strrchr(main_module->path, '\\'); RET(String *, str_utf8(t, n ? n + 1 : main_module->path)); }
+static i32 data_at(Array *dom_data, String *k) { if (dom_data) for (i32 i = 0; i < dom_data->len; i += 2) { String *s = ARR(dom_data, String *)[i]; if (s && s->len == k->len && !memcmp(s->ch, k->ch, 2 * (size_t)k->len)) return i; } return -1; }
+IC(ad_get) { String *k = A(String *, 1); if (!k) throw_argnull(t, "name"); char *n = str_c(k); Object *v = NULL; Dom *const d = ad_dom(A(Object *, 0)); Array *const da = d ? d->data : dom_data; const i32 i = data_at(da, k); if (i >= 0) v = ARR(da, Object *)[i + 1]; else if (d && (!strcmp(n, "APPBASE") || !strcmp(n, "APP_CONFIG_FILE")) && d->setup) v = FLD(d->setup, fld_off(d->setup->cls, n[3] == 'B' ? "application_base" : "configuration_file"), Object *); else if (!strcmp(n, "APPBASE")) { char b[1100]; v = &str_utf8(t, exe_dir(b, sizeof b))->o; } else if (!strcmp(n, "APP_CONFIG_FILE")) { char b[1100]; snprintf(b, sizeof b, "%s.config", main_module->path); v = &str_utf8(t, b)->o; } free(n); RET(Object *, v); }
+IC(ad_set) { String *volatile k = A(String *, 1); Object *volatile v = A(Object *, 2); Dom *const d = ad_dom(A(Object *, 0)); Array **const p = d ? &d->data : &dom_data; if (!k) throw_argnull(t, "name"); i32 i = data_at(*p, k); if (i < 0) { const i32 n = *p ? (*p)->len : 0; Array *x = arr_new(t, K.a_object, n + 2); if (n) memcpy(x->data, (*p)->data, 8 * (size_t)n); static bool on; if (!d && !on) { on = true; gc_root(&dom_data); } *p = x; i = n; ARR(x, String *)[i] = k; } ARR(*p, Object *)[i + 1] = v; }
 static bool raise_event(ClrThread *t, const char *field, Object *arg) { Object *d = FLD(domain, fld_off(K.appdomain, field), Object *); if (!d) return false; cls_members(d->cls); Object *x = clr_invoke_catch(t, d->cls->invoke, (u64[]){ (u64)d, (u64)domain, (u64)arg }, NULL); (void)x; return true; }
 void clr_exit(ClrThread *t, u32 code) { clr_jit_report();
     if (!exiting) { exiting = true; exit_code = (i32)code; Class *c = cls_get("System", "EventArgs"); cls_init(t, c); raise_event(t, "ProcessExit", *(Object **)static_addr(t, cls_field(c, "Empty"))); code = (u32)exit_code; }
@@ -647,7 +656,7 @@ const IcEnt ic_core[] = {
 #define TV(ty, n) { "System.Threading.Thread::VolatileRead(System." ty "&)", vr_##n }, { "System.Threading.Thread::VolatileWrite(System." ty "&,System." ty ")", vw_##n }
     TV("Byte", u1), TV("SByte", i1), TV("Int16", i2), TV("UInt16", u2), TV("Int32", 4), TV("UInt32", 4), TV("Single", 4), TV("Int64", 8), TV("UInt64", 8), TV("IntPtr", 8), TV("UIntPtr", 8), TV("Object", 8), TV("Double", 8), { "System.Threading.Volatile::Read", vr_8 }, { "System.Threading.Volatile::Write", vw_8 },
 #define TH(n) "System.Threading.Thread::" n
-    { TH("ConstructInternalThread"), th_construct }, { TH("GetCurrentThread_icall"), th_current }, { TH("Thread_internal"), th_start }, { TH("JoinInternal"), th_join }, { TH("SleepInternal"), th_sleep }, { TH("YieldInternal"), th_yield }, { TH("InterruptInternal"), th_interrupt }, { TH("GetDomainID"), th_domid }, { TH("GetName_internal"), th_getname }, { TH("SetName_icall"), th_setname }, { TH("GetState"), th_getstate }, { TH("SetState"), th_setstate }, { TH("ClrState"), th_clrstate }, { TH("GetPriorityNative"), th_getprio }, { TH("SetPriorityNative"), th_setprio },
+    { TH("ConstructInternalThread"), th_construct }, { TH("GetCurrentThread_icall"), th_current }, { TH("Thread_internal"), th_start }, { TH("JoinInternal"), th_join }, { TH("SleepInternal"), th_sleep }, { TH("YieldInternal"), th_yield }, { TH("InterruptInternal"), th_interrupt }, { TH("GetName_internal"), th_getname }, { TH("SetName_icall"), th_setname }, { TH("GetState"), th_getstate }, { TH("SetState"), th_setstate }, { TH("ClrState"), th_clrstate }, { TH("GetPriorityNative"), th_getprio }, { TH("SetPriorityNative"), th_setprio },
     { TH("ByteArrayToRootDomain"), th_same }, { TH("ByteArrayToCurrentDomain"), th_same }, { TH("SystemMaxStackStize"), th_maxstack }, { TH("SpinWait_nop"), ic_nop }, { TH("Abort_internal"), th_abort }, { TH("ResetAbortNative"), th_reset }, { TH("GetAbortExceptionState"), th_abstate }, { TH("SuspendInternal"), th_susp }, { TH("ResumeInternal"), th_resume }, { "System.Threading.InternalThread::Thread_free_internal", ic_nop },
 #define TP(n) "System.Threading.ThreadPool::" n
     { TP("RequestWorkerThread"), tp_request }, { TP("SetMinThreadsNative"), tp_setmin }, { TP("SetMaxThreadsNative"), tp_setmax }, { TP("GetMinThreadsNative"), tp_getmin }, { TP("GetMaxThreadsNative"), tp_getmax }, { TP("GetAvailableThreadsNative"), tp_avail }, { TP("NotifyWorkItemComplete"), ic_true }, { TP("ReportThreadStatus"), ic_nop }, { TP("NotifyWorkItemProgressNative"), ic_nop }, { TP("NotifyWorkItemQueued"), ic_nop }, { TP("InitializeVMTp"), ic_nop },
@@ -658,7 +667,7 @@ const IcEnt ic_core[] = {
     { EN("GetWindowsFolderPath"), en_folder }, { EN("internalBroadcastSettingChange"), ic_nop }, { EN("FailFast"), en_failfast }, { EN("GetIs64BitOperatingSystem"), ic_true }, { EN("get_ProcessorCount"), en_ncpu }, { EN("GetPageSize"), en_page }, { EN("GetLogicalDrivesInternal"), en_drives }, { EN("GetMachineConfigPath"), en_config }, { EN("internalGetGacPath"), en_gac }, { EN("internalGetHome"), en_home }, { EN("get_bundled_machine_config"), ic_null },
     { "System.DateTime::GetSystemTimeAsFileTime", dt_now }, { "Microsoft.Win32.NativeMethods::GetCurrentProcessId", pid_ }, { "System.CLRConfig::CheckThrowUnobservedTaskExceptions", ic_false },
 #define AD(n) "System.AppDomain::" n
-    { AD("getCurDomain"), ad_cur }, { AD("getRootDomain"), ad_cur }, { AD("getSetup"), ad_setup }, { AD("getFriendlyName"), ad_name }, { AD("GetData"), ad_get }, { AD("SetData"), ad_set }, { AD("InternalSetDomainByID"), ad_cur }, { AD("InternalSetDomain"), ad_cur }, { AD("InternalPushDomainRef"), ic_nop }, { AD("InternalPushDomainRefByID"), ic_nop }, { AD("InternalPopDomainRef"), ic_nop }, { AD("InternalGetProcessGuid"), ad_guid }, { AD("InternalIsFinalizingForUnload"), ic_false }, { AD("DoUnhandledException"), ad_unh },
+    { AD("getSetup"), ad_setup }, { AD("GetData"), ad_get }, { AD("SetData"), ad_set }, { AD("InternalPushDomainRef"), ic_nop }, { AD("InternalPushDomainRefByID"), ic_nop }, { AD("InternalPopDomainRef"), ic_nop }, { AD("DoUnhandledException"), ad_unh },
     { "System.Enum::InternalCompareTo", e_cmp }, { "System.Enum::InternalGetUnderlyingType", e_under }, { "System.Enum::GetEnumValuesAndNames", e_values }, { "System.Enum::InternalBoxEnum", e_box }, { "System.Enum::get_value", e_val }, { "System.Enum::InternalHasFlag", e_flag }, { "System.Enum::get_hashcode", e_hash }, { "System.ValueType::InternalEquals", v_equals }, { "System.ValueType::InternalGetHashCode", v_hash },
     { "System.Delegate::AllocDelegateLike_internal", d_alloc }, { "System.Delegate::CreateDelegate_internal", d_create }, { "System.Delegate::GetVirtualMethod_internal", d_virt }, { "System.Reflection.MethodBase::GetCurrentMethod", md_cur }, { "System.NumberFormatter::GetFormatterTables", nf_tables },
     { "System.Runtime.InteropServices.RuntimeInformation::GetRuntimeArchitecture", ri_arch }, { "System.Runtime.InteropServices.RuntimeInformation::GetOSName", ri_os }, { "System.Runtime.Versioning.VersioningHelper::GetRuntimeId", ic_true }, { "System.Security.SecurityManager::get_SecurityEnabled", ic_false }, { "System.Security.SecurityManager::set_SecurityEnabled", ic_nop }, { "System.Security.Policy.Evidence::IsAuthenticodePresent", ic_false },
@@ -680,13 +689,13 @@ static ICall ic_get(const char *s, size_t n) { for (u32 h = ichash(s, n); ictab[
 static ICall ic_find(const char *b);
 static const char *ov_cls[32]; static int ov_n;
 void clr_overrides(Class *c); void clr_overrides(Class *c) { // phương thức có mã IL nhưng bộ chạy làm thay: tên trong bảng bắt đầu bằng '+'
-    if (!ov_n) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) if (*e->name == '+') { const char *q = strstr(e->name, "::"); const size_t n = (size_t)(q - e->name - 1); char b[200]; memcpy(b, e->name + 1, n); b[n] = 0; int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n && ov_n < 32) ov_cls[ov_n++] = perm_str(b); } if (!ov_n) ov_n = 1, ov_cls[0] = ""; }
+    if (!ov_n) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote, ic_domain }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) if (*e->name == '+') { const char *q = strstr(e->name, "::"); const size_t n = (size_t)(q - e->name - 1); char b[200]; memcpy(b, e->name + 1, n); b[n] = 0; int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n && ov_n < 32) ov_cls[ov_n++] = perm_str(b); } if (!ov_n) ov_n = 1, ov_cls[0] = ""; }
     if (c->nest) return; char b[300]; snprintf(b, sizeof b, "%s.%s", c->ns, c->name); int k = 0; while (k < ov_n && strcmp(ov_cls[k], b)) k++; if (k == ov_n) return;
     for (u32 i = 0; i < c->nmethods; i++) { char s[1024] = "+"; Method *m = &c->methods[i]; mth_signame(m, s + 1, sizeof s - 1); ICall f = ic_find(s); if (f) { m->is_icall = true; m->icall = f; } }
 }
 static ICall ic_find(const char *b) {
     static bool ready; LOCKED();
-    if (!ready) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) { u32 h = ichash(e->name, strlen(e->name)); while (ictab[h].e) h = (h + 1) & 4095; ictab[h].e = e; } ready = true; }
+    if (!ready) { const IcEnt *all[] = { ic_core, ic_refl, ic_io, ic_globe, ic_native, ic_marshal, ic_sys, ic_emit, ic_remote, ic_domain }; for (size_t i = 0; i < sizeof all / sizeof *all; i++) for (const IcEnt *e = all[i]; e->name; e++) { u32 h = ichash(e->name, strlen(e->name)); while (ictab[h].e) h = (h + 1) & 4095; ictab[h].e = e; } ready = true; }
     UNLOCK();
     ICall f = ic_get(b, strlen(b)); if (!f) f = ic_get(b, (size_t)(strchr(b, '(') - b));
     return f;
@@ -725,10 +734,10 @@ void clr_main(Cpu *c) {
     known();
     char host[4096]; if (!path_host(main_module->path, host, sizeof host)) die("clr: không thấy %s", main_module->path);
     ClrThread *t = clr_attach(c); t->main = true; FLD(t->internal, off_state, u32) = 0;
-    Object *d = obj_new(t, K.appdomain); domain = d; gc_root(&domain); { Field *f = cls_field(K.appdomain, "default_domain"); if (f) *(Object **)static_addr(t, f) = d; }
+    Object *d = obj_new(t, K.appdomain); domain = d; gc_root(&domain); { extern void dom_boot(Object *); dom_boot(d); } { Field *f = cls_field(K.appdomain, "default_domain"); if (f) *(Object **)static_addr(t, f) = d; }
     *(Object **)static_addr(t, cls_field(K.string, "Empty")) = &str_intern(t, str_alloc(t, 0), true)->o;
     Image *im = image_open(host, false); if (!im) process_exit(0x8007000bu);
-    im->user = main_module;
+    im->user = main_module; { extern void px_startup(Image *); px_startup(im); }
     if ((im->cli_flags & 2) && !(im->cli_flags & 0x20000) && !im->pe64) clr_unsupported("chương trình chỉ chạy 32 bit");
     if (!im->entry || im->cli_flags & 0x10) clr_unsupported("điểm vào không phải mã IL");
     Method *m = mth_token(im, im->entry, NULL, NULL); if (!m) { if (clr_pending_type_error()) clr_throw_type_error(t); die("clr: không có điểm vào"); }

@@ -391,6 +391,7 @@ void cls_layout(Class *c) {
     __atomic_store_n(&c->lv_layout, 2, __ATOMIC_RELEASE);
     UNLOCK();
 }
+void static_link(Class *c); void static_link(Class *c) { c->next_static = static_list; __atomic_store_n(&static_list, c, __ATOMIC_RELEASE); } // giữ clr_lock
 void cls_statics(Class *c) {
     if (__atomic_load_n(&c->lv_members, __ATOMIC_ACQUIRE) & 2) return;
     cls_layout(c);
@@ -414,7 +415,7 @@ void cls_statics(Class *c) {
 void *static_addr(ClrThread *t, Field *f) {
     Class *c = f->cls; cls_statics(c);
     if (f->has_rva) { const u32 r = md_find(c->im, T_FIELDRVA, 1, f->row); return (void *)image_rva(c->im, md(c->im, T_FIELDRVA, r, 0)); }
-    if (!f->tls) return c->statics + f->offset;
+    if (!f->tls) return dom_here(t, c)->statics + f->offset;
     if (t->ntls <= c->tls_id) { const u32 n = (c->tls_id | 63) + 1; u8 **v = calloc(n, sizeof *v); if (t->tls) memcpy(v, t->tls, t->ntls * sizeof *v); u8 **old = t->tls; __atomic_store_n(&t->tls, v, __ATOMIC_RELEASE); t->ntls = n; free(old); }
     if (!t->tls[c->tls_id]) t->tls[c->tls_id] = calloc(1, (c->tls_size + 7) & ~7u);
     return t->tls[c->tls_id] + f->offset;

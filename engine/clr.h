@@ -59,7 +59,7 @@ struct Image {
     void **strs;                        // ldstr đã nội hoá, theo lệch trong #US (bảng băm nhỏ)
     void *user;
     Object *asm_obj, *mod_obj;          // RuntimeAssembly, RuntimeModule
-    bool corlib, from_bytes, refonly;
+    bool corlib, from_bytes, refonly; int dom; // dom: AppDomain đã nạp nó, 0 là mặc định
     struct Dyn *dyn;                    // Reflection.Emit, xem clr_emit.c
 };
 extern Image *clr_images, *corlib;
@@ -120,7 +120,7 @@ struct Class {
     _Atomic u32 init_owner; Object *init_exc;
     u32 native_size, native_align; void *marsh; // bố cục khi đưa sang mã Windows
     const u8 *fnsig; Image *fnim;
-    Class *px, *proxy_of; bool px_act;   // lớp proxy của kiểu này; kiểu được bọc nếu đây là lớp proxy; xem clr_remote.c
+    Class *px, *proxy_of; u64 *px_rc; bool px_act, shadow; u8 neu;   // lớp proxy của kiểu này; kiểu được bọc nếu đây là lớp proxy; xem clr_remote.c
     Method *ctor0; u8 *alloc_info;
 };
 typedef struct { i32 off; u32 size; } JNote;                // size > 0: biến có thể bị trỏ tới; 0: ô có trường nhỏ hơn 8 byte bị ghi riêng
@@ -227,7 +227,7 @@ struct ClrThread {
     int depth; bool background, pool, main, fg;
     pthread_cond_t cv;                   // Monitor.Wait
     Object *wait_on; bool pulsed; ClrThread *wait_next; u32 id;
-    _Atomic bool interrupted, sock_stop; bool in_sock; _Atomic u32 pend, aborting; Object *abort_state, *context; // pend: 1 Thread.Abort đang chờ, 2 Thread.Suspend; xem clr_pend
+    _Atomic bool interrupted, sock_stop; bool in_sock; _Atomic u32 pend, aborting; Object *abort_state, *context; struct Dom *dom, *home; // dom: AppDomain phụ đang chạy, NULL là domain mặc định // pend: 1 Thread.Abort đang chờ, 2 Thread.Suspend; xem clr_pend
     jmp_buf *oom;
 };
 extern __thread ClrThread *clr_self;
@@ -310,8 +310,11 @@ Object *const_box(ClrThread *t, Image *im, u32 coded_parent, Class *as); // hằ
 
 // ---- InternalCall ----
 typedef struct { const char *name; ICall fn; } IcEnt;    // "Lớp::Tên" hoặc "Lớp::Tên(kiểu,kiểu)"
-extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_marshal[], ic_sys[], ic_emit[], ic_remote[];
-extern bool px_mode; bool px_mbr(Class *c); void px_scan(Image *im); Method *px_method(Method *g); bool px_has(ClrThread *t, Object *o, Class *to); Object *px_new(ClrThread *t, Class *c); // clr_remote.c
+extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_marshal[], ic_sys[], ic_emit[], ic_remote[], ic_domain[];
+typedef struct Dom { struct Dom *next; int id; Object *ad, *setup; Array *data; char *name; bool dead, unloading; Class **k, **v; u32 n, mask; const char *dirs[8]; int ndirs; } Dom;
+extern bool px_dom; bool dom_neutral(Class *c); Class *dom_class(Dom *d, Class *c); int dom_cur(void); Object *dom_ad(ClrThread *t);
+static inline Class *dom_here(ClrThread *t, Class *c) { return unlikely(t && t->dom != NULL) && !c->shadow && dom_neutral(c) ? dom_class(t->dom, c) : c; }
+extern bool px_mode; bool px_mbr(Class *c); void px_scan(Image *im); Method *px_method(Method *g); bool px_has(ClrThread *t, Object *o, Class *to); Object *px_new(ClrThread *t, Class *c); Object *px_load(ClrThread *t, Object *o, Field *f, bool get); void px_store(ClrThread *t, Object *o, Field *f, Object *tmp); // clr_remote.c
 ICall icall_find(Method *m);
 char *mth_signame(Method *m, char *out, size_t cap);     // "Lớp::Tên(kiểu,...)"
 #define IC(n) static void n(ClrThread *t __attribute__((unused)), u8 *a __attribute__((unused)), void *r __attribute__((unused)))

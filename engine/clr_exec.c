@@ -262,7 +262,8 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(RETV): { u8 *const v = fp + ip->a; const u32 n = (u32)ip->b; fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; memmove(fp + ip->d, v, n); NEXT; }
     OP(PXCK): { Object *const o = S(Object *, 0); if (unlikely(o && o->cls->proxy_of)) { Method *const w = px_method(fr->m); if (!w->ins) { SAVE; clr_prepare(t, w); } fr->m = w; ip = w->ins; GO; } NEXT; } // đầu phương thức của lớp MarshalByRefObject
     OP(PXNEW): { Method *const m = ip->p; SAVE; Object *const o = px_new(t, m->cls); S(Object *, ip->d) = o; S(Object *, ip->a) = o; ENTER(m, fp + ip->a); }
-    OP(PXFLD): { Object *const o = S(Object *, ip->a); if (unlikely(o && o->cls->proxy_of)) { SAVE; clr_unsupported("truy cập trường %s qua proxy", ((Field *)ip->p)->name); } NEXT; }
+    OP(PXFLD): { Object *const o = S(Object *, ip->a); const bool far = o && o->cls->proxy_of; if (ip->d >= 0) S(Object *, ip->d) = far ? o : NULL; if (unlikely(far)) { SAVE; if (ip->b == 2) clr_unsupported("lấy địa chỉ trường %s qua proxy", ((Field *)ip->p)->name); S(Object *, ip->a) = px_load(t, o, ip->p, ip->b == 0); } NEXT; }
+    OP(PXFST): { Object *const o = S(Object *, ip->b); if (unlikely(o != NULL)) { SAVE; px_store(t, o, ip->p, S(Object *, ip->a)); } NEXT; }
     OP(NEWOBJ): { Method *const m = ip->p; Class *const c = m->cls; SAVE; Object *const o = likely(c->sc != 0xff && !c->has_final) ? gc_alloc(t, c, c->size, c->sc) : obj_new(t, c); S(Object *, ip->d) = o; S(Object *, ip->a) = o; ENTER(m, fp + ip->a); }
     OP(NEWALLOC): { Class *const c = ip->p; SAVE; S(Object *, ip->d) = likely(c->sc != 0xff && !c->has_final) ? gc_alloc(t, c, c->size, c->sc) : obj_new(t, c); NEXT; }
     OP(NEWARR): { Class *const c = ip->p; const i64 n = S(i64, ip->a); SAVE; const u64 sz = ARR_DATA + (u64)n * c->elem->vsize; if (likely((u64)n < 4096 && sz <= 1024)) { Array *const r = (Array *)gc_alloc(t, c, sz, gc_sizeclass(sz)); r->len = (i32)n; S(Array *, ip->d) = r; } else S(u8 *, ip->d) = new_array(t, c, n); NEXT; }
@@ -274,6 +275,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(CAST): { Object *const o = S(Object *, ip->a); if (o) { CastCache *const k = ip->p; Class *const c = o->cls; if (c != k->to && c != atomic_load_explicit(&k->yes, memory_order_relaxed) && !cast_slow(k, c)) { SAVE; if (c->proxy_of ? !px_has(t, o, k->to) : !cls_is_com(c) || !com_has(t, o, k->to)) throw_cast(t, c, k->to); } } S(Object *, ip->d) = o; NEXT; }
     OP(ISINST): { Object *o = S(Object *, ip->a); if (o) { CastCache *const k = ip->p; Class *const c = o->cls; if (c != k->to && c != atomic_load_explicit(&k->yes, memory_order_relaxed) && !cast_slow(k, c)) { SAVE; if (c->proxy_of ? !px_has(t, o, k->to) : !cls_is_com(c) || !com_has(t, o, k->to)) o = NULL; } } S(Object *, ip->d) = o; NEXT; }
     OP(LDFTNV): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; SAVE; Method *m = vt_find(o->cls, ip->p); if (!m) bad_call(t, ip->p); S(Method *, ip->d) = m; NEXT; }
+    OP(DCINIT): { Class *const c = ip->p; if (t->dom || atomic_load_explicit(&c->init, memory_order_acquire) != 2) { SAVE; cls_init(t, c); } NEXT; } // lớp của mscorlib khi có thể có nhiều AppDomain
     OP(CINIT): { Class *const c = ip->p; if (atomic_load_explicit(&c->init, memory_order_acquire) != 2) { SAVE; cls_init(t, c); } if (atomic_load_explicit(&c->init, memory_order_acquire) == 2 && !fr->m->jcode) __atomic_store_n(&ip->h, table[OP_NOP], __ATOMIC_RELAXED); NEXT; }
     OP(ZEROM): { BASE(p) memset(p, 0, (u32)ip->b); NEXT; }
     OP(CPBLK): { const u32 n = S(u32, ip->d); u8 *const x = S(u8 *, ip->a), *const y = S(u8 *, ip->b); if (n) { if (!x || !y) goto nre; memmove(x, y, n); } NEXT; }
@@ -448,6 +450,7 @@ void throw_cast(ClrThread *t, Class *from, Class *to) { char a[700], b[700]; clr
 static pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t init_cv = PTHREAD_COND_INITIALIZER;
 static Class *waiting_on[4096]; // theo số luồng: đang chờ cctor của lớp nào
 void cls_init(ClrThread *t, Class *c) {
+    c = dom_here(t, c);
     if (likely(atomic_load_explicit(&c->init, memory_order_acquire) == 2)) return;
     cls_members(c); cls_statics(c);
     if (!c->has_cctor || c->is_open) { atomic_store(&c->init, 2); return; }
