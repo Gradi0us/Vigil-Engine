@@ -1,4 +1,5 @@
 #include "metric_api.h"
+#include "gpu_profile.h"
 // ddraw.dll của engine: DirectDraw 1, 2, 4, 7 và mặt ảnh 1 tới 7 làm trên CPU, đưa ra cửa sổ bằng gui_present_image; Direct3D 7 đứng trên máy vẽ của nt_d3d9.c.
 // Tệp này được nt_d3d9.c gộp vào (cùng đơn vị dịch). Phần 2D không cần Vulkan.
 // Mỗi đối tượng có một con trỏ giao diện cho từng đời; nội dung mặt ảnh nằm ở bộ nhớ CPU, bản trên GPU chỉ có khi Direct3D dùng tới.
@@ -279,7 +280,7 @@ DR(dd_setmode) { DV; u32 w = U32(1), h = U32(2), b = U32(3); if (!d->coop) retur
 DR(dd_wait) { u32 f = U32(1); if (f == 1 || f == 4) return vblank(); return E_NOTIMPL; }
 DR(dd_mem) { Dev *v = dev_get(); u32 mb = v ? (u32)v->gpu_memory_mb : 256; if (mb > 1024) mb = 1024; if (arg(c, 2)) *P(u32, 2) = mb << 20; if (arg(c, 3)) *P(u32, 3) = mb << 20; return 0; }
 DR(dd_fromdc) { DV; u64 dc = arg(c, 1); void **o = P(void *, 2); if (!o) return E_INVALIDARG; *o = NULL; SLOCK; for (DSrf *s = d->all; s; s = s->link) if (dc && s->dc == dc) { atomic_fetch_add(&s->ref, 1); *o = &s->i[ver == 3 ? 4 : 3]; SRET(0); } SRET(DDE(255)); }
-DR(dd_ident) { DV; u8 *o = P(u8, 1); if (!o) return E_INVALIDARG; Dev *v = dev_get(); memset(o, 0, ver == 3 ? 1072 : 1064); snprintf((char *)o, 512, "vigil7.dll"); snprintf((char *)o + 512, 512, "%s", v ? v->name : "Vigil"); u32 q[6] = { 0x000a0f00, 0x001f0000, v ? v->props.vendorID : 0, v ? v->props.deviceID : 0, 0, 0 }; memcpy(o + 1024, q, 24); if (v) memcpy(o + 1048, v->props.pipelineCacheUUID, 16); return 0; }
+DR(dd_ident) { DV; u8 *o = P(u8, 1); if (!o) return E_INVALIDARG; Dev *v = dev_get(); memset(o, 0, ver == 3 ? 1072 : 1064); const VigilGpuProfile *g = vigil_gpu_profile(); snprintf((char *)o, 512, "vigil7.dll"); snprintf((char *)o + 512, 512, "%s", g->name); u32 q[6] = { VIGIL_DISPLAY_VERSION_LOW, VIGIL_DISPLAY_VERSION_HIGH, g->vendor, g->device, 0, 0 }; memcpy(o + 1024, q, 24); if (v) memcpy(o + 1048, v->props.pipelineCacheUUID, 16); return 0; }
 static const ApiFn v_dd[] = { dd_qi, dd_add, dd_rel, s_zero, dd_clip, dd_pal, dd_mksrf, dd_dup, dd_enummodes, dd_enumsrf, s_zero, dd_caps, dd_mode, dd_fourcc, dd_gdisrf, dd_hz, dd_scan, dd_vb, dd_init, dd_restore, dd_coop, dd_setmode, dd_wait, dd_mem, dd_fromdc, s_zero, s_zero, dd_ident, s_unsup, s_unsup };
 _Static_assert(sizeof v_dd / sizeof *v_dd == 30, "bảng IDirectDraw7 lệch");
 DR(f_DirectDrawCreate) { void **o = P(void *, 1); if (!o) return E_INVALIDARG; *o = NULL; if (arg(c, 2)) return 0x80040110u; DDraw *d = dd_new(); if (!d) return E_OUTOFMEMORY; *o = &d->i[0]; return 0; }

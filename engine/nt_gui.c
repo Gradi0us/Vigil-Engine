@@ -1,6 +1,7 @@
 // Phần còn lại của user32 (màn hình, tài nguyên, bộ nhớ tạm, chữ), các DLL nhỏ quanh nó, giờ của winmm (tiếng ở nt_snd.c), xinput, và bảng api_gui.
 #define GUI_INTERNAL
 #include "nt_ext.h"
+#include "gpu_profile.h"
 #include "vg_hid.h"
 #include "tap.h"
 #include "toi_uu.h"
@@ -135,9 +136,16 @@ static u64 enum_devices(Cpu *c, bool wide) { // DISPLAY_DEVICE
     u8 *o = capacity < 8 + 416 * k ? temp : out;
     memset(o + 4, 0, 416 * k + 4);
     put_ascii(o + 4, arg(c, 0) ? "\\\\.\\DISPLAY1\\Monitor0" : display_name, wide);
-    put_ascii(o + 4 + 32 * k, arg(c, 0) ? "Vigil Monitor" : "Vigil Display", wide);
     memcpy(o + 4 + 160 * k, &flags, 4);
-    put_ascii(o + 8 + 160 * k, "PCI\\VEN_5647&DEV_0500", wide);
+    if (arg(c, 0)) {
+        put_ascii(o + 4 + 32 * k, "Vigil Monitor", wide);
+        put_ascii(o + 8 + 160 * k, "MONITOR\\Default_Monitor\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0001", wide);
+    } else { // như Windows: đúng tên và mã card mà D3D9, DXGI và registry khai
+        const VigilGpuProfile *g = vigil_gpu_profile(); char text[128];
+        snprintf(text, sizeof text, "%s", g->name); put_ascii(o + 4 + 32 * k, text, wide);
+        put_ascii(o + 8 + 160 * k, g->hardware, wide);
+        put_ascii(o + 8 + 288 * k, "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000", wide);
+    }
     if (o == temp) memcpy(out + 4, temp + 4, capacity - 4);
     return 1;
 }
@@ -194,7 +202,11 @@ API(user32_DisplayConfigGetDeviceInfo) {
     case 3:
         first_mode(); p[5] = first_w; p[6] = first_h;
         display_signal(p+8, p[5], p[6]); break;
-    case 4: put_ascii((u8 *)(p+5), "PCI\\VEN_5647&DEV_0500", true); break;
+    case 4: { // adapterDevicePath: đường giao diện GUID_DISPLAY_DEVICE_ARRIVAL của card
+        char path[128]; snprintf(path, sizeof path, "\\\\?\\%.80s#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}", vigil_gpu_profile()->instance);
+        for (char *q = path + 4; *q; q++) if (*q == '\\') *q = '#';
+        put_ascii((u8 *)(p+5), path, true); break;
+    }
     }
     return 0;
 }

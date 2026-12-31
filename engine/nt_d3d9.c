@@ -2,6 +2,7 @@
 // Tài nguyên đếm hai loại lượt giữ: ref là của chương trình, hold là của chính lớp này (đang gắn vào device, đang nằm trong state block).
 #include "metric_api.h"
 #include "d3d_sm3.h"
+#include "gpu_profile.h"
 #include "toi_uu.h"
 #include "bo_nho.h"
 #include <sys/mman.h>
@@ -1308,7 +1309,8 @@ R(o_add) { return (u64)atomic_fetch_add(&P(D3D, 0)->ref, 1) + 1; }
 R(o_rel) { return d3d_release(P(D3D, 0)); }
 R(o_ok) { (void)c; return 0; }
 R(o_one) { (void)c; return 1; }
-R(o_ident) { u8 *o = P(u8, 3); Dev *v = dev_get(); if (!o || U32(1)) return INVALIDCALL; memset(o, 0, 1104); snprintf((char *)o, 512, "vigil9.dll"); snprintf((char *)o + 512, 512, "%s", v ? v->name : "Vigil"); snprintf((char *)o + 1024, 32, "\\\\.\\DISPLAY1"); u32 q[6] = { 0x000a0f00, 0x001f0000, v ? v->props.vendorID : 0, v ? v->props.deviceID : 0, 0, 0 }; memcpy(o + 1056, q, 24); if (v) memcpy(o + 1080, v->props.pipelineCacheUUID, 16); o[1096] = 1; return 0; }
+R(o_ident) { // tên, số card và phiên bản driver lấy cùng nguồn với DXGI, registry và WMI
+    u8 *o = P(u8, 3); Dev *v = dev_get(); if (!o || U32(1)) return INVALIDCALL; const VigilGpuProfile *g = vigil_gpu_profile(); memset(o, 0, 1104); snprintf((char *)o, 512, "vigil9.dll"); snprintf((char *)o + 512, 512, "%s", g->name); snprintf((char *)o + 1024, 32, "\\\\.\\DISPLAY1"); u32 q[6] = { VIGIL_DISPLAY_VERSION_LOW, VIGIL_DISPLAY_VERSION_HIGH, g->vendor, g->device, 0, 0 }; memcpy(o + 1056, q, 24); if (v) memcpy(o + 1080, v->props.pipelineCacheUUID, 16); o[1096] = 1; return 0; }
 static const u16 modes[][2] = { { 640, 480 }, { 720, 480 }, { 800, 600 }, { 1024, 768 }, { 1152, 864 }, { 1280, 720 }, { 1280, 768 }, { 1280, 800 }, { 1280, 960 }, { 1280, 1024 }, { 1360, 768 }, { 1366, 768 }, { 1440, 900 }, { 1600, 900 }, { 1600, 1200 }, { 1680, 1050 }, { 1920, 1080 }, { 1920, 1200 }, { 2560, 1440 }, { 2560, 1600 }, { 3840, 2160 } };
 static int mode_list(u32 want, u32 out[4]) { // xếp tăng theo rộng rồi cao, chế độ đang dùng chen vào đúng chỗ
     u32 m[4]; mode_now(m); int n = 0; bool put = false;

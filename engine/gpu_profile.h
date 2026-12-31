@@ -7,4 +7,7 @@ typedef struct {
     uint64_t vram, shared;
 } VigilGpuProfile;
 const VigilGpuProfile *vigil_gpu_profile(void);
-#define VIGIL_DISPLAY_VERSION "21.1.0.0"
+// Một phiên bản driver duy nhất cho registry, WMI, D3D9 và DXGI: trên Windows bốn nơi này luôn trùng nhau
+#define VIGIL_DISPLAY_VERSION "31.0.101.5000"
+#define VIGIL_DISPLAY_VERSION_HIGH (31u << 16 | 0u)
+#define VIGIL_DISPLAY_VERSION_LOW (101u << 16 | 5000u)

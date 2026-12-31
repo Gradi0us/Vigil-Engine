@@ -2,6 +2,7 @@
 // Cuối tệp là các thiết bị mở bằng \\.\: đĩa, ổ, và mã DeviceIoControl của chúng.
 #include "nt_them_nhan2.h"
 #include "vg_cpu_profile.h"
+#include "gpu_profile.h"
 #include <fcntl.h>
 #include <errno.h>
 #include <dirent.h>
@@ -52,7 +53,7 @@ static void dev_scan(void) {
     // GPU hỏi DXGI để tên và mã khớp với những gì game thấy ở chỗ khác
     u8 iid[16] = { 0x78, 0xae, 0x0a, 0x77, 0x6f, 0xf2, 0xba, 0x4d, 0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87 }; u64 f = 0, ad = 0;
     if (api_address("dxgi", "CreateDXGIFactory1") && !(u32)CALL("dxgi", "CreateDXGIFactory1", (u64)iid, (u64)&f) && f) { for (u32 i = 0; i < 4 && !(u32)com_call((void *)f, 7, 2, (u64[]){ i, (u64)&ad }) && ad; i++) { u8 d[320] = { 0 }; if (!com_call((void *)ad, 8, 1, (u64[]){ (u64)d })) { char nm[256]; w2a((u16 *)(void *)d, 128, nm, sizeof nm); u32 v = rd4(d + 256), dv = rd4(d + 260), sub = rd4(d + 264), rev = rd4(d + 268);
-                snprintf(id, sizeof id, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\3&11583659&0&%02X", v & 0xffff, dv & 0xffff, sub, rev & 255, 0x10 + i * 8); snprintf(hw, sizeof hw, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", v & 0xffff, dv & 0xffff, sub, rev & 255); dev_add(0, id, hw, nm, v == 0x10de ? "NVIDIA" : v == 0x1002 ? "Advanced Micro Devices, Inc." : v == 0x8086 ? "Intel Corporation" : v == 0x13b5 ? "ARM" : v == 0x5143 ? "Qualcomm" : v == 0x5647 ? "Vigil" : "Unknown", "vigilgpu", &if_display); } com_call((void *)ad, 2, 0, NULL); ad = 0; } com_call((void *)f, 2, 0, NULL); }
+                snprintf(id, sizeof id, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X\\3&11583659&0&%02X", v & 0xffff, dv & 0xffff, sub, rev & 255, 0x10 + i * 8); snprintf(hw, sizeof hw, "PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X&REV_%02X", v & 0xffff, dv & 0xffff, sub, rev & 255); dev_add(0, id, hw, nm, v == 0x10de ? "NVIDIA" : v == 0x1002 ? "Advanced Micro Devices, Inc." : v == 0x8086 ? "Intel Corporation" : v == 0x13b5 ? "ARM" : v == 0x5143 ? "Qualcomm" : v == 0x5647 ? "Vigil" : v == 0x10005 ? "Mesa" : "Unknown", "vigilgpu", &if_display); } com_call((void *)ad, 2, 0, NULL); ad = 0; } com_call((void *)f, 2, 0, NULL); }
     dev_add(1, "SCSI\\DISK&VEN_VIGIL&PROD_VIRTUAL_DISK\\4&2617AEAE&0&000000", "SCSI\\DiskVIGIL___Virtual_Disk____1.0_", "Vigil Virtual Disk", "(Standard disk drives)", "disk", &if_disk);
     dev_add(C_VOLUME, "STORAGE\\VOLUME\\{00000000-0000-0000-0000-000000000001}#0000000000100000", "STORAGE\\Volume", "Volume", "Microsoft", "volume", &if_vol);
     DIR *dir = opendir("/sys/class/net"); struct dirent *e; int k = 0; while (dir && (e = readdir(dir)) && k < 6) { if (e->d_name[0] == '.' || !strcmp(e->d_name, "lo")) continue; snprintf(p, sizeof p, "/sys/class/net/%s/address", e->d_name); read_line(p, t, sizeof t); if (strlen(t) != 17) continue; bool wl = !strncmp(e->d_name, "wl", 2); snprintf(id, sizeof id, "ROOT\\NET\\%04d", k++); snprintf(desc, sizeof desc, "%s Network Adapter (%s)", wl ? "Wireless" : "Ethernet", e->d_name); dev_add(2, id, "root\\vigilnet", desc, "Vigil", "vigilnet", &if_net); } if (dir) closedir(dir);
@@ -103,7 +104,7 @@ FAILS2(SetupDiCreateDeviceInfo, 5) FAILS2(SetupDiCreateDeviceInterface, 5) FAILS
 F(SetupDiDeleteDeviceInfo) { DevSet *s = ds(c, arg(c, 0)); Dev *d = s ? did(c, arg(c, 1)) : NULL; if (!d) return 0; for (int i = 0; i < s->n; i++) if (&devs[s->dev[i]] == d) { memmove(s->dev + i, s->dev + i + 1, (size_t)(s->n - i - 1) * sizeof *s->dev); s->n--; return 1; } return fail(c, 0xE000020Bu); }
 F(SetupDiDeleteDeviceInterfaceData) { DevSet *s = ds(c, arg(c, 0)); Dev *d = s ? ifd(c, arg(c, 1)) : NULL; if (!d) return 0; for (int i = 0; i < s->m; i++) if (&devs[s->ifc[i]] == d) { memmove(s->ifc + i, s->ifc + i + 1, (size_t)(s->m - i - 1) * sizeof *s->ifc); s->m--; return 1; } return fail(c, 0xE0000225u); }
 // driver của từng thiết bị: card hình khớp với DXGI và registry, còn lại là driver có sẵn trong Windows
-static const char *drv_version(const Dev *d) { return d->cls == C_DISPLAY ? "31.0.15.5222" : "10.0." WIN_STR(WIN_FILE_BUILD) ".1"; }
+static const char *drv_version(const Dev *d) { return d->cls == C_DISPLAY ? VIGIL_DISPLAY_VERSION : "10.0." WIN_STR(WIN_FILE_BUILD) ".1"; }
 static u64 drv_date(const Dev *d) { return d->cls == C_DISPLAY ? 133625376000000000ull : 127953216000000000ull; } // 2024-06-11, 2006-06-21 (ngày chung của driver có sẵn)
 // SP_DRVINFO_DATA: mỗi thiết bị một driver, đúng cái đang chạy
 F(SetupDiBuildDriverInfoList) { return ds(c, arg(c, 0)) != NULL; } F(SetupDiDestroyDriverInfoList) { return ds(c, arg(c, 0)) != NULL; }

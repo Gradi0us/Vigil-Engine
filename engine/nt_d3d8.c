@@ -154,7 +154,7 @@ static const ApiFn v8_dev[] = { d8_qi, d_add, d_rel, d_tcl, d_vidmem, d_ok, d_ge
 _Static_assert(sizeof v8_dev / sizeof *v8_dev == 97, "bảng IDirect3DDevice8 lệch");
 // ---- IDirect3D8 ----
 R(o8_qi) { D3D *o = P(D3D, 0); const Guid *g = P(Guid, 1); void **p = P(void *, 2); if (!p) return E_POINTER; *p = NULL; if (!guid_eq(g, &IID_UNK) && !IS8(D3D)) return E_NOINTERFACE; atomic_fetch_add(&o->ref, 1); *p = o; return 0; }
-R(o8_ident) { u8 *o = P(u8, 3); Dev *v = dev_get(); if (!o || U32(1)) return INVALIDCALL; memset(o, 0, 1068); snprintf((char *)o, 512, "vigil8.dll"); snprintf((char *)o + 512, 512, "%s", v ? v->name : "Vigil"); u32 q[6] = { 0x000a0f00, 0x001f0000, v ? v->props.vendorID : 0, v ? v->props.deviceID : 0, 0, 0 }; memcpy(o + 1024, q, 24); if (v) memcpy(o + 1048, v->props.pipelineCacheUUID, 16); o[1064] = 1; return 0; }
+R(o8_ident) { u8 *o = P(u8, 3); Dev *v = dev_get(); if (!o || U32(1)) return INVALIDCALL; memset(o, 0, 1068); const VigilGpuProfile *g = vigil_gpu_profile(); snprintf((char *)o, 512, "vigil8.dll"); snprintf((char *)o + 512, 512, "%s", g->name); u32 q[6] = { VIGIL_DISPLAY_VERSION_LOW, VIGIL_DISPLAY_VERSION_HIGH, g->vendor, g->device, 0, 0 }; memcpy(o + 1024, q, 24); if (v) memcpy(o + 1048, v->props.pipelineCacheUUID, 16); o[1064] = 1; return 0; }
 R(o8_nmode) { return U32(1) ? 0 : (u64)mode_list(~0u, NULL) * 2; } // mỗi cỡ hai lần: 32 bit và 16 bit
 R(o8_enum) { u32 k = U32(2), *o = P(u32, 3); if (!o || U32(1) || (int)(k / 2) >= mode_list(~0u, NULL)) return INVALIDCALL; mode_list(k / 2, o); o[3] = k & 1 ? 23 : 22; return 0; }
 R(o8_caps) { Dev *v = dev_get(); if (!arg(c, 3) || U32(1)) return INVALIDCALL; if (!v) return NOTAVAILABLE; caps8(v, P(u32, 3)); return 0; }

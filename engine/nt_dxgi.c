@@ -327,6 +327,7 @@ static void gpu_profile_init(void) {
     case 0x8086: d.provider = "Intel Corporation"; break;
     case 0x13b5: d.provider = "ARM"; break;
     case 0x5143: d.provider = "Qualcomm"; break;
+    case VK_VENDOR_ID_MESA: d.provider = "Mesa"; break;
     default: d.provider = "Unknown"; break;
     }
     // DXGI uses full IDs. PCI fields are 16-bit.
@@ -357,7 +358,7 @@ M(adp, CheckInterfaceSupport) {
     const Guid *g = P(Guid, 1);
     if (!g) return E_INVALIDARG;
     if (!guid_eq(g, &IID_D3D10) && !guid_eq(g, &IID_D3D10_1) && !guid_eq(g, &iid_device[0])) return DXGI_ERROR_UNSUPPORTED; // như Windows: chỉ hỏi được về D3D10
-    if (P(u64, 2)) *P(u64, 2) = 31ull << 48 | 0ull << 32 | 101ull << 16 | 5000;
+    if (P(u64, 2)) *P(u64, 2) = (u64)VIGIL_DISPLAY_VERSION_HIGH << 32 | VIGIL_DISPLAY_VERSION_LOW;
     return D3D_OK;
 }
 static u64 local_budget(Dev *d) { // máy có VK_EXT_memory_budget thì hỏi thật: phần các app khác đang chiếm đã bị trừ

@@ -1,0 +1,13 @@
+d3d9 True 0
+1104 True \\.\DISPLAY1
+dxgi 0 0
+desc 0
+d3d10 0
+display True \\.\DISPLAY1 5
+name True True
+id True True
+key True
+registry True True
+version True
+release 0 0
+#thoát 0
