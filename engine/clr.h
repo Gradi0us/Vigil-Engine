@@ -101,7 +101,7 @@ struct Class {
     u8 is_vt, is_enum, is_iface, is_dlg, is_abstract, has_refs, is_open, is_gdef, is_exc;
     u8 align, sc;                        // sc: lớp cỡ của heap, 0xff: chưa tính hoặc lớn
     _Atomic u8 init;                     // cctor: 0 chưa, 1 đang chạy, 2 xong, 3 lỗi
-    u8 lv_layout, lv_vt, lv_members, before_field_init, has_cctor, blittable_known, blittable, contagious, has_final, is_byreflike, weird; // mức đã nạp
+    u8 lv_layout, lv_vt, lv_members, before_field_init, has_cctor, blittable_known, blittable, contagious, has_final, is_byreflike, weird, made; // mức đã nạp
     u32 *refs; u32 nrefs;                // lệch của con trỏ trong giá trị (tính từ đầu giá trị, không kể đầu đối tượng)
     Class *parent, *elem, *gdef;         // elem: mảng, con trỏ, byref, và kiểu nền của enum
     Class **gargs; u32 ngargs;           // tham số generic (của định nghĩa: chính các K_VAR của nó)

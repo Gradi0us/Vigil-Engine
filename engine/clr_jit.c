@@ -393,7 +393,7 @@ static void emit_one(u32 k, const Scan *sc) {
     case OP_STRCH: { const int x = useg(8, a, 0), y = useg(4, b, 1); elem_addr_check(x, y); addi(8, 4, x, STR_CHARS); const int r = defg(4, d, 2); memx(7, true, r, 4, y, false); fing(4, d, r); return; }
     case OP_TLSADDR: sync_all(); save_ip(k); mov(8, 0, TH); movp(1, q->p); lda(2, d); ccall(h_tls); return;
     case OP_NULLCK: raw(cb(8, false, useg(8, a, 0))); return;
-    case OP_FENCE: w(0xd5033bbf); return;
+    case OP_FENCE: w(b ? 0xd5033abf : 0xd5033bbf); return; // dmb ishst, dmb ish
     case OP_MIN4: case OP_MAX4: { const int x = useg(4, a, 0), y = useg(4, b, 1), r = defg(4, d, 2); r3(0x6b00001f, 0, x, y); w(0x1a800000u | (u32)y << 16 | (u32)(op == OP_MIN4 ? LT : GT) << 12 | (u32)x << 5 | (u32)r); fing(4, d, r); return; }
     case OP_XADD4: case OP_XADD8: case OP_XCHG4: case OP_XCHG8: case OP_CMPXCHG4: case OP_CMPXCHG8: { // ldaxr, stlxr; dmb cho đúng thứ tự như lệnh LOCK
         const int z = op == OP_XADD8 || op == OP_XCHG8 || op == OP_CMPXCHG8 ? 8 : 4; const u32 s8 = z == 8 ? 1u << 30 : 0; const bool cx = op == OP_CMPXCHG4 || op == OP_CMPXCHG8; const int x = useg(8, a, 0), y = useg(z, b, 1), c = cx ? useg(z, (i32)q->i, 4) : 0; raw(cb(8, false, x));
@@ -435,7 +435,7 @@ static void emit_one(u32 k, const Scan *sc) {
             save_ip(k); mem(0, true, 4, 0, offsetof(Method, jcode)); raw(cb(8, false, 4)); mem(0, false, 2, FP, a); to_enter(a); u32 *o = jmp(); here(m2); w(0x7100081fu); raw(bc(NE)); mem(0, true, 0, 3, K.d_method); raw(cb(8, false, 0)); save_ip(k); mem(0, true, 4, 0, offsetof(Method, jcode)); raw(cb(8, false, 4)); to_enter(a + 8); here(o); return; } // 2: phương thức tĩnh, bỏ ô delegate
         mem(0, true, 3, FP, a); raw(cb(8, false, 3)); mem(0, true, 3, 3, 0);
         if (op == OP_CALLV) { mem(0, true, 0, 3, offsetof(Class, vt)); mem(0, true, 0, 0, 8 * (i64)b); }
-        else { movp(4, q->p); mem(0, true, 1, 4, offsetof(CallCache, cls)); mem(0, true, 0, 4, offsetof(CallCache, m)); r3(0xeb00001f, 0, 1, 3); u32 *e = bc(EQ); mem(0, true, 1, 4, offsetof(CallCache, cls2)); mem(0, true, 0, 4, offsetof(CallCache, m2)); r3(0xeb00001f, 0, 1, 3); raw(bc(NE)); here(e); }
+        else { movp(4, q->p); mem(0, true, 1, 4, offsetof(CallCache, cls)); mem(0, true, 0, 4, offsetof(CallCache, m)); r3(0xeb00001f, 0, 1, 3); u32 *e = bc(EQ); mem(0, true, 1, 4, offsetof(CallCache, cls2)); mem(0, true, 0, 4, offsetof(CallCache, m2)); r3(0xeb00001f, 0, 1, 3); raw(bc(NE)); here(e); raw(cb(8, false, 0)); } // m đọc sớm hơn cls thì có thể còn NULL; m chỉ được ghi một lần nên khác NULL là đúng
         save_ip(k); mem(2, true, 2, 0, offsetof(Method, thisadj)); u32 *s = cb(4, true, 2); add_cold(s, C_ADJ, a); to_enter(a); return; }
     default: die("clr jit: %s", clr_op_name[op]);
     }
@@ -450,7 +450,7 @@ static void stubs(void) {
     for (int i = 0; i < 4; i++) w(0x6d400000u | (u32)(12 + 2 * i) << 15 | (u32)(9 + 2 * i) << 10 | 31u << 5 | (u32)(8 + 2 * i));
     w(0xa8cb7bfd); w(0xd65f03c0);
     // vào phương thức x0 với khung ở x1; x30: chỗ quay lại
-    st_enter = ep; mem(0, true, 2, 0, offsetof(Method, jcode)); u32 *s1 = cb(8, false, 2); mem(2, true, 3, 0, offsetof(Method, frame)); r3(0x8b000000, 3, 1, 3); mem(0, true, 4, TH, TOFF(stack_end)); r3(0xeb00001f, 0, 3, 4); u32 *s2 = bc(HI);
+    st_enter = ep; addi(8, 2, 0, offsetof(Method, jcode)); w(0xc8dffc42u); /* ldar x2, [x2]: thấy mã thì phải thấy frame */ u32 *s1 = cb(8, false, 2); mem(2, true, 3, 0, offsetof(Method, frame)); r3(0x8b000000, 3, 1, 3); mem(0, true, 4, TH, TOFF(stack_end)); r3(0xeb00001f, 0, 3, 4); u32 *s2 = bc(HI);
     addi(8, 5, FR, 2 * FRS); mem(0, true, 4, TH, TOFF(frames_end)); r3(0xeb00001f, 0, 5, 4); u32 *s3 = bc(CS);
     mem(0, true, 6, FR, offsetof(Frame, asp)); mem(0, false, 30, FR, NRET); mem(0, false, 0, FR, FRS + offsetof(Frame, m)); mem(0, false, 1, FR, FRS + offsetof(Frame, fp)); mem(0, false, 6, FR, FRS + offsetof(Frame, asp));
     addi(8, FR, FR, FRS); mem(0, false, FR, TH, TOFF(fr)); mov(8, FP, 1); w(0xd61f0000 | 2u << 5);
@@ -464,7 +464,10 @@ static void stubs(void) {
     r3(0xeb00001f, 0, 0, 1); u32 *up = bc(HI); u32 *l1 = ep; w(0xf8408424u); w(0xf8008404u); w(0xf1002042u); set_at(bc(NE), l1); u32 *l2 = ep; mem(0, true, 30, FR, NRET); u32 *s6 = cb(8, false, 30); w(0xd65f03c0); here(s6); addi(8, 0, 3, sizeof(Ins)); b_to(st_go); // ldr x4, [x1], #8; str x4, [x0], #8; subs x2, x2, #8
     here(up); u32 *l3 = ep; w(0xf1002042u); w(0xf8626824u); w(0xf8226804u); set_at(cb(8, true, 2), l3); b_to(l2); // chép từ cuối: subs x2, x2, #8; ldr x4, [x1, x2]; str x4, [x0, x2]
 }
-static void publish(u32 *from, u32 *to) { __builtin___clear_cache((char *)from, (char *)to); if (rx) __builtin___clear_cache((char *)from + rx, (char *)to + rx); }
+static void sync_cores(void) { // nhân khác có thể đã nạp trước lệnh cũ ở vùng này: MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE bắt chúng chạy một isb. Nhân Linux quá cũ hoặc qemu không có thì thôi
+    static int st; if (!st) st = syscall(SYS_membarrier, 64, 0, 0) ? -1 : 1; if (st > 0) syscall(SYS_membarrier, 32, 0, 0);
+}
+static void publish(u32 *from, u32 *to) { __builtin___clear_cache((char *)from, (char *)to); if (rx) __builtin___clear_cache((char *)from + rx, (char *)to + rx); sync_cores(); }
 static struct { Method *m; u32 ip; bool raw; u64 n; } prof[8192]; // VIGIL_CLR_JIT=3: đếm chỗ mã máy phải nhường
 void clr_jit_count(Method *m, const Ins *ip, bool raw) { const u32 k = (u32)(ip - m->ins); u32 h = (u32)(((u64)m >> 4) * 31 + k * 7 + raw) & 8191; for (int i = 0; i < 64; i++, h = (h + 1) & 8191) { if (!prof[h].m) { prof[h].ip = k; prof[h].raw = raw; prof[h].m = m; } if (prof[h].m == m && prof[h].ip == k && prof[h].raw == raw) { prof[h].n++; return; } } }
 static int prof_cmp(const void *a, const void *b) { const u64 x = *(const u64 *)((const u8 *)a + 16), y = *(const u64 *)((const u8 *)b + 16); return x < y ? 1 : x > y ? -1 : 0; }

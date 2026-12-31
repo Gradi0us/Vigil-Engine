@@ -162,6 +162,13 @@ static void fence(Tr *t) {
     (void)t;
 #endif
 }
+static void fence_st(Tr *t) { // đối tượng mới phải thấy được trọn vẹn trước con trỏ tới nó: struct có con trỏ chép bằng lệnh ghi thường
+#ifdef __aarch64__
+    emit(t, OP_FENCE, 0, 0, 1, NULL);
+#else
+    (void)t;
+#endif
+}
 static void load_slot(Tr *t, Class *c, i32 off, bool vol) { // giá trị kiểu c nằm sẵn trong khung ở `off`
     cls_layout(c);
     if ((c->st >= S_I4 && c->st != S_VT && c->st != S_VOID && !(off & 3)) || (c->st == S_VT && !(c->vsize & 7) && !(off & 7))) { Ent *e = push_raw(t, E_SLOT, vk(c), c, slot_size(c)); e->off = off; e->vol = vol; return; }
@@ -194,7 +201,7 @@ static void store_slot(Tr *t, Class *c, i32 off, Ent *v) { // ghi vào khung, đ
 static void store_mem(Tr *t, Class *c, Ent *p, i32 off, Ent *v) {
     cls_layout(c);
     if (p->k == E_ADDR) { if (c->vsize < 8) note(t, p->off + off, 0); store_slot(t, c, p->off + off, v); return; }
-    coerce(t, v, c); flush_vol(t);
+    coerce(t, v, c); flush_vol(t); if (c->st == S_VT && c->has_refs) fence_st(t);
     if (p->k == E_C8 && p->imm) { emit(t, op_sts[c->st], 0, src(t, v), (i32)c->vsize, PU(p->imm + off)); return; }
     const i32 a = src(t, p), b = src(t, v);
     if (c->st == S_VT && !c->has_refs && c->vsize == 8) emit(t, OP_ST8, off, a, b, NULL); else if (c->st == S_VT && c->vsize == 16) emit(t, OP_ST16, off, a, b, NULL);

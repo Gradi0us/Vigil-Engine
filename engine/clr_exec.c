@@ -49,7 +49,7 @@ extern u64 conv_ovf(ClrThread *t, u64 raw, int code); __attribute__((noinline)) 
     return to < ET_I8 ? (u32)v : (u64)v;
 }
 void cls_ready(Class *c); void cls_ready(Class *c) { // sẵn sàng để tạo đối tượng
-    if (c->alloc_info) return;
+    if (__atomic_load_n(&c->alloc_info, __ATOMIC_ACQUIRE)) return;
     cls_layout(c); cls_vtable(c); cls_members(c);
     Class *k = c; bool fin = false;
     if (c->kind <= K_INST && !c->is_vt && c->vt) { static i32 slot = -1; if (slot < 0) { cls_vtable(K.object); Method *f = cls_method(K.object, "Finalize", 0); slot = f ? f->slot : 0; } Method *f = c->vt[slot]; fin = f && f->cls != K.object; }
@@ -59,7 +59,8 @@ void cls_ready(Class *c); void cls_ready(Class *c) { // sẵn sàng để tạo 
 }
 extern void gc_finalizable(Object *o);
 Object *obj_new(ClrThread *t, Class *c) {
-    if (unlikely(!c->alloc_info)) { cls_ready(c); if (clr_pending_type_error()) clr_throw_type_error(t); }
+    if (unlikely(!__atomic_load_n(&c->alloc_info, __ATOMIC_ACQUIRE))) { // sc, has_final chỉ đúng sau khi thấy alloc_info
+        cls_ready(c); if (clr_pending_type_error()) clr_throw_type_error(t); }
     Object *o = c->sc != 0xff ? gc_alloc(t, c, c->size, c->sc) : gc_alloc_slow(t, c, c->size);
     if (unlikely(c->has_final)) gc_finalizable(o);
     return o;
@@ -67,7 +68,7 @@ Object *obj_new(ClrThread *t, Class *c) {
 static __attribute__((noinline)) Object *box_nullable(ClrThread *t, Class *c, Class *n, const void *v) { cls_layout(c); if (!*(const u8 *)((const u8 *)v + cls_field(c, "hasValue")->offset)) return NULL; return obj_box(t, n, (const u8 *)v + cls_field(c, "value")->offset); }
 Object *obj_box(ClrThread *t, Class *c, const void *v) {
     if (unlikely(c->gdef != NULL && c->gdef == K.nullable && c->kind == K_INST)) return box_nullable(t, c, c->gargs[0], v);
-    if (likely(c->vsize <= 8 && c->alloc_info && c->sc != 0xff && !c->has_final)) { u64 w = 0; const u32 z = c->vsize; if (z == 4) { u32 x; memcpy(&x, v, 4); w = x; } else if (z == 8) memcpy(&w, v, 8); else memcpy(&w, v, z); Object *o = gc_alloc(t, c, c->size, c->sc); FLD(o, OBJ_HDR, u64) = w; return o; } // ô nhỏ nhất 32 byte: ghi đủ 8 byte vẫn trong ô
+    if (likely(__atomic_load_n(&c->alloc_info, __ATOMIC_ACQUIRE) && c->vsize <= 8 && c->sc != 0xff && !c->has_final)) { u64 w = 0; const u32 z = c->vsize; if (z == 4) { u32 x; memcpy(&x, v, 4); w = x; } else if (z == 8) memcpy(&w, v, 8); else memcpy(&w, v, z); Object *o = gc_alloc(t, c, c->size, c->sc); FLD(o, OBJ_HDR, u64) = w; return o; } // ô nhỏ nhất 32 byte: ghi đủ 8 byte vẫn trong ô
     u64 keep[4]; const u32 s = c->vsize; if (s <= sizeof keep) { memcpy(keep, v, s); v = keep; }
     Object *o = obj_new(t, c); memcpy((u8 *)o + OBJ_HDR, v, s); return o;
 }
@@ -85,7 +86,7 @@ static __attribute__((noinline)) bool cast_slow(CastCache *k, Class *c) {
 }
 static __attribute__((noinline)) Method *cache_find(ClrThread *t, CallCache *k, Object *o) {
     Class *c = o->cls;
-    if (__atomic_load_n(&k->cls2, __ATOMIC_ACQUIRE) == c) { Method *m = k->m2; if (k->cls2 == c) return m; }
+    if (__atomic_load_n(&k->cls2, __ATOMIC_ACQUIRE) == c) return k->m2;
     // bảng chung cho nơi gọi gặp nhiều lớp
     static struct { _Atomic(Class *) c; _Atomic(Method *) d, m; } tab[4096]; const u32 h = (u32)(((u64)c >> 4 ^ (u64)k->decl >> 3) * 0x9e3779b1u) >> 20;
     Method *m = NULL;
@@ -94,12 +95,12 @@ static __attribute__((noinline)) Method *cache_find(ClrThread *t, CallCache *k, 
         m = vt_find(c, k->decl); if (clr_pending_type_error()) clr_throw_type_error(t);
         if (!m) clr_throw_new(t, "System", "EntryPointNotFoundException", "Entry point was not found.");
         LOCKED(); atomic_store(&tab[h].c, NULL); atomic_store(&tab[h].d, k->decl); atomic_store(&tab[h].m, m); atomic_store(&tab[h].c, c);
-        if (!k->cls) { k->m = m; __atomic_store_n(&k->cls, c, __ATOMIC_RELEASE); } else if (!k->cls2) { k->m2 = m; __atomic_store_n(&k->cls2, c, __ATOMIC_RELEASE); }
+        if (!k->cls) { __atomic_store_n(&k->m, m, __ATOMIC_RELEASE); __atomic_store_n(&k->cls, c, __ATOMIC_RELEASE); } else if (!k->cls2) { __atomic_store_n(&k->m2, m, __ATOMIC_RELEASE); __atomic_store_n(&k->cls2, c, __ATOMIC_RELEASE); }
         UNLOCK();
     }
     return m;
 }
-void clr_prepare(ClrThread *t, Method *m) { if (!m->ins && !clr_translate(t, m)) clr_throw_type_error(t); }
+void clr_prepare(ClrThread *t, Method *m) { if (!__atomic_load_n(&m->ins, __ATOMIC_ACQUIRE) && !clr_translate(t, m)) clr_throw_type_error(t); }
 static __attribute__((noinline)) u8 *new_array(ClrThread *t, Class *c, i64 n) { return (u8 *)arr_new(t, c, n); }
 static __attribute__((noinline)) void bad_call(ClrThread *t, Method *m) {
     char b[600]; if (m->is_icall && m->cls->flags & 0x1000) clr_throw_new(t, "System", "InvalidOperationException", "Method '%s' of a ComImport class has no corresponding interface method.", mth_signame(m, b, sizeof b));
@@ -146,9 +147,14 @@ static inline void zero_area(u8 *p, u32 n) { u64 *q = (u64 *)p; for (u32 i = 0; 
 #define S(T, o) (*(ALIAS(T) *)(fp + (o)))
 #define NEXT do { ip++; goto *(base_label + (i32)ip->h); } while (0)
 #define GO goto *(base_label + (i32)ip->h)
+#ifdef __aarch64__
+#define LOCKDMB atomic_thread_fence(memory_order_seq_cst) // ldaxr/stlxr không chặn lệnh đọc phía sau vượt lên, còn Interlocked phải là rào hai chiều
+#else
+#define LOCKDMB (void)0
+#endif
 #define SAVE (fr->ip = ip)
 #define ENTER(M, N) do { Method *m_ = (M); u8 *n_ = (N); SAVE; fr->nret = NULL; \
-    if (unlikely(!m_->ins)) clr_prepare(t, m_); \
+    if (unlikely(!__atomic_load_n(&m_->ins, __ATOMIC_ACQUIRE))) clr_prepare(t, m_); /* frame, zsize chỉ đúng sau khi thấy ins */ \
     if (unlikely(n_ + m_->frame > send || fr + 2 >= fend)) overflow(t); \
     fr[1].m = m_; fr[1].fp = n_; fr[1].asp = fr->asp; fr++; atomic_signal_fence(memory_order_release); t->fr = fr; fp = n_; ip = m_->ins; \
     if (m_->zsize) zero_area(fp + m_->zoff, m_->zsize); GO; } while (0)
@@ -250,7 +256,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(CALL): ENTER((Method *)ip->p, fp + ip->a);
     OP(CALLN): if (unlikely(!S(u64, ip->a))) goto nre; ENTER((Method *)ip->p, fp + ip->a);
     OP(CALLV): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; Method *const m = o->cls->vt[ip->b]; S(u64, ip->a) += m->thisadj; ENTER(m, fp + ip->a); }
-    OP(CALLC): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; CallCache *const k = ip->p; Method *m; if (likely(k->cls == o->cls)) m = k->m; else { SAVE; m = cache_find(t, k, o); } S(u64, ip->a) += m->thisadj; ENTER(m, fp + ip->a); }
+    OP(CALLC): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; CallCache *const k = ip->p; Method *m; if (likely(__atomic_load_n(&k->cls, __ATOMIC_ACQUIRE) == o->cls)) m = k->m; else { SAVE; m = cache_find(t, k, o); } S(u64, ip->a) += m->thisadj; ENTER(m, fp + ip->a); }
     OP(CALLIC): SAVE; ((Method *)ip->p)->icall(t, fp + ip->a, fp + ip->d); NEXT;
     OP(CALLPTR): { Method *const g = ip->p; Method *m = S(Method *, ip->b); if (unlikely(!m)) goto nre; if (g->is_pinvoke) { SAVE; extern Method *native_method(ClrThread *, Method *, u64); m = native_method(t, g, (u64)m); } ENTER(m, fp + ip->a); }
     OP(DLGINV): {
@@ -298,7 +304,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(INITBLK): { const u32 n = S(u32, ip->d); u8 *const x = S(u8 *, ip->a); if (n) { if (!x) goto nre; memset(x, S(u8, ip->b), n); } NEXT; }
     OP(LOCALLOC): { const u64 n = (S(u64, ip->a) + 15) & ~15ull; if (unlikely(n > (u64)(t->asp_end - fr->asp))) overflow(t); memset(fr->asp, 0, n); S(u8 *, ip->d) = fr->asp; fr->asp += n; NEXT; }
     OP(NULLCK): if (unlikely(!S(u64, ip->a))) goto nre; NEXT;
-    OP(FENCE): atomic_thread_fence(memory_order_seq_cst); NEXT;
+    OP(FENCE): if (ip->b) atomic_thread_fence(memory_order_release); else atomic_thread_fence(memory_order_seq_cst); NEXT; // b: chỉ cần thứ tự giữa các lệnh ghi
     OP(THROW): { Object *const o = S(Object *, ip->a); SAVE; if (!o) throw_nre(t); clr_throw(t, o); }
     OP(RETHROW): { SAVE; extern _Noreturn void clr_rethrow(ClrThread *, Object *); clr_rethrow(t, S(Object *, ip->a)); }
     OP(FINCALL): S(const Ins *, ip->a) = ip + 1; ip = ip->p; GO;
@@ -322,17 +328,18 @@ void clr_interp(ClrThread *t, Frame *unused) {
         const Ins *const q = ip + 1; u8 *const n = fp + ip->a; Method *m = q->p; SAVE;
         if (ip->b == OP_CALLPTR) { m = S(Method *, q->b); if (unlikely(!m)) goto nre; }
         else if (ip->b != OP_CALL) { Object *const o = *(Object **)n; if (unlikely(!o)) NEXT; if (ip->b == OP_CALLV) m = o->cls->vt[q->b]; else if (ip->b == OP_CALLC) m = cache_find(t, q->p, o); if (ip->b != OP_CALLN) *(u64 *)n += m->thisadj; }
-        if (unlikely(!m->ins)) clr_prepare(t, m); if (unlikely(fp + m->frame > send)) overflow(t);
+        if (unlikely(!__atomic_load_n(&m->ins, __ATOMIC_ACQUIRE))) clr_prepare(t, m); if (unlikely(fp + m->frame > send)) overflow(t);
         memmove(fp, n, m->argsize); fr->m = m; fr->asp = fr[-1].asp; ip = m->ins; SAVE; if (m->zsize) zero_area(fp + m->zoff, m->zsize); GO; }
     OP(JIT): { // chạy mã máy tới khi nó nhường: bit 0 = 1 là chạy bản gốc của Ins đó
+        atomic_thread_fence(memory_order_acquire); // đã thấy op JIT thì phải thấy cả jent, jorig và mã máy
         u64 r = clr_jit_go(t, fr, fp, clr_jit_entry(fr->m, ip)); fr = t->fr; fp = fr->fp; ip = (Ins *)(r & ~1ull);
         if (unlikely(atomic_load_explicit(&t->park_req, memory_order_relaxed))) { extern void gc_park_now(ClrThread *); gc_park_now(t); }
         if (unlikely(clr_jit_prof)) clr_jit_count(fr->m, ip, r & 1);
         if (r & 1) goto *(base_label + (i32)fr->m->jorig[ip - fr->m->ins]); GO; }
-    OP(XADD4): { BASE(p) S(u32, ip->d) = __atomic_add_fetch((u32 *)p, S(u32, ip->b), __ATOMIC_SEQ_CST); NEXT; } OP(XADD8): { BASE(p) S(u64, ip->d) = __atomic_add_fetch((u64 *)p, S(u64, ip->b), __ATOMIC_SEQ_CST); NEXT; }
-    OP(XCHG4): { BASE(p) S(u32, ip->d) = __atomic_exchange_n((u32 *)p, S(u32, ip->b), __ATOMIC_SEQ_CST); NEXT; } OP(XCHG8): { BASE(p) S(u64, ip->d) = __atomic_exchange_n((u64 *)p, S(u64, ip->b), __ATOMIC_SEQ_CST); NEXT; }
-    OP(CMPXCHG4): { BASE(p) u32 e = S(u32, (i32)ip->i); __atomic_compare_exchange_n((u32 *)p, &e, S(u32, ip->b), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); S(u32, ip->d) = e; NEXT; }
-    OP(CMPXCHG8): { BASE(p) u64 e = S(u64, (i32)ip->i); __atomic_compare_exchange_n((u64 *)p, &e, S(u64, ip->b), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); S(u64, ip->d) = e; NEXT; }
+    OP(XADD4): { BASE(p) S(u32, ip->d) = __atomic_add_fetch((u32 *)p, S(u32, ip->b), __ATOMIC_SEQ_CST); LOCKDMB; NEXT; } OP(XADD8): { BASE(p) S(u64, ip->d) = __atomic_add_fetch((u64 *)p, S(u64, ip->b), __ATOMIC_SEQ_CST); LOCKDMB; NEXT; }
+    OP(XCHG4): { BASE(p) S(u32, ip->d) = __atomic_exchange_n((u32 *)p, S(u32, ip->b), __ATOMIC_SEQ_CST); LOCKDMB; NEXT; } OP(XCHG8): { BASE(p) S(u64, ip->d) = __atomic_exchange_n((u64 *)p, S(u64, ip->b), __ATOMIC_SEQ_CST); LOCKDMB; NEXT; }
+    OP(CMPXCHG4): { BASE(p) u32 e = S(u32, (i32)ip->i); __atomic_compare_exchange_n((u32 *)p, &e, S(u32, ip->b), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); LOCKDMB; S(u32, ip->d) = e; NEXT; }
+    OP(CMPXCHG8): { BASE(p) u64 e = S(u64, (i32)ip->i); __atomic_compare_exchange_n((u64 *)p, &e, S(u64, ip->b), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); LOCKDMB; S(u64, ip->d) = e; NEXT; }
     OP(GETTYPE): { Object *const o = S(Object *, ip->a); if (unlikely(!o)) goto nre; SAVE; S(Object *, ip->d) = likely(o->cls->type_obj != NULL) ? o->cls->type_obj : type_object(t, o->cls); NEXT; }
     // ---- cặp gộp: làm lệnh đầu rồi nhảy thẳng vào thân lệnh sau (ip đã chỉ đúng lệnh sau nên ngoại lệ vẫn đúng chỗ) ----
 #define B_MOV4 S(u32, ip->d) = S(u32, ip->a);

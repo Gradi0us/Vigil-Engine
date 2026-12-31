@@ -107,7 +107,7 @@ static u8 prim_et(const char *n) {
 Class *cls_typedef(Image *im, u32 row) {
     if (row - 1 >= im->t[T_TYPEDEF].rows) return NULL;
     Class *c = __atomic_load_n(&im->typedefs[row], __ATOMIC_ACQUIRE);
-    if (c) return c;
+    if (c && __atomic_load_n(&c->made, __ATOMIC_ACQUIRE)) return c; // chưa made: luồng khác còn đang dựng, phải đợi ở khoá
     LOCKED();
     if ((c = im->typedefs[row])) { UNLOCK(); return c; }
     c = cls_new(K_DEF);
@@ -136,7 +136,7 @@ Class *cls_typedef(Image *im, u32 row) {
     c->st = st_of(c->et);
     set_supers(c);
     if (c->is_vt && im->t[T_CUSTOMATTR].rows) c->is_byreflike = cls_custom_attr(im, row << 5 | 3, "System.Runtime.CompilerServices", "IsByRefLikeAttribute") != 0;
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&c->made, 1, __ATOMIC_RELEASE);
     UNLOCK();
     return c;
 }
@@ -227,7 +227,7 @@ static Class *no_type(Image *im, const char *ns, const char *name, const char *f
 }
 static Class *typeref(Image *im, u32 row) {
     if (row - 1 >= im->t[T_TYPEREF].rows) return NULL;
-    if (im->typerefs[row]) return im->typerefs[row];
+    { Class *const x = __atomic_load_n(&im->typerefs[row], __ATOMIC_ACQUIRE); if (x && (x->kind != K_DEF || !x->row || __atomic_load_n(&x->made, __ATOMIC_ACQUIRE))) return x; }
     const u32 scope = md(im, T_TYPEREF, row, 0); const char *name = md_name(im, T_TYPEREF, row, 1), *ns = md_name(im, T_TYPEREF, row, 2); Class *c = NULL;
     switch (scope & 3) {
     case 0: c = image_find(im, ns, name); break;
@@ -255,7 +255,7 @@ static Class *typeref(Image *im, u32 row) {
     }
     }
     if (!c) return no_type(im, ns, name, im->name);
-    return im->typerefs[row] = c;
+    __atomic_store_n(&im->typerefs[row], c, __ATOMIC_RELEASE); return c;
 }
 Class *cls_token(Image *im, u32 tok, const GCtx *g) {
     const u32 row = tok & 0xffffff; Class *c; if (unlikely(im->dyn != NULL) && dyn_owns(im, tok)) return dyn_class(im, tok, g);

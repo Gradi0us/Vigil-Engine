@@ -39,13 +39,13 @@ String *str_intern(ClrThread *t, String *s, bool add) {
 extern void cls_ready(Class *c);
 Array *arr_new(ClrThread *t, Class *c, i64 n) {
     if (n < 0 || n > 0x7fffffff) clr_throw_new(t, "System", "OverflowException", NULL);
-    if (unlikely(!c->alloc_info)) { cls_ready(c); if (clr_pending_type_error()) clr_throw_type_error(t); }
+    if (unlikely(!__atomic_load_n(&c->alloc_info, __ATOMIC_ACQUIRE))) { cls_ready(c); if (clr_pending_type_error()) clr_throw_type_error(t); }
     const u64 size = ARR_DATA + (u64)n * c->elem->vsize;
     Array *a = (Array *)(size <= 32768 ? gc_alloc(t, c, size, gc_sizeclass(size)) : gc_alloc_slow(t, c, size));
     a->len = (i32)n; return a;
 }
 Array *arr_new_md(ClrThread *t, Class *c, const i32 *len, const i32 *lo) {
-    if (!c->alloc_info) cls_ready(c);
+    if (!__atomic_load_n(&c->alloc_info, __ATOMIC_ACQUIRE)) cls_ready(c);
     u64 n = 1; const int rk = c->rank; for (int i = 0; i < rk; i++) { if (len[i] < 0) clr_throw_new(t, "System", "OverflowException", NULL); n *= (u64)len[i]; if (n > 0x7fffffff) clr_throw_new(t, "System", "OutOfMemoryException", "Array dimensions exceeded supported range."); }
     const u64 data = (ARR_DATA + n * c->elem->vsize + 7) & ~7ull, size = data + 8 * (u64)rk;
     Array *a = (Array *)(size <= 32768 ? gc_alloc(t, c, size, gc_sizeclass(size)) : gc_alloc_slow(t, c, size));
@@ -58,7 +58,7 @@ i32 obj_hash(Object *o) {
     return (i32)o->hash;
 }
 Object *type_object(ClrThread *t, Class *c) {
-    if (c->type_obj) return c->type_obj;
+    { Object *const o = __atomic_load_n(&c->type_obj, __ATOMIC_ACQUIRE); if (o) return o; }
     Object *o = obj_new(t, K.rtype); FLD(o, K.t_impl, Class *) = c;
     LOCKED(); if (!c->type_obj) { gc_root(&c->type_obj); __atomic_store_n(&c->type_obj, o, __ATOMIC_RELEASE); } UNLOCK();
     return c->type_obj;
@@ -197,8 +197,8 @@ static void run_thread(void *p) {
     (void)fg; thread_over(t);
 }
 static void thread_over(ClrThread *t) {
-    Object *in = t->internal; pthread_mutex_lock(&join_lock); const bool fg = t->fg; const u32 st0 = FLD(in, off_state, u32); FLD(in, off_state, u32) = (st0 & ~(u32)(TS_WAIT | TS_UNSTARTED | TS_BACKGROUND)) | TS_STOPPED; FLD(in, off_ithread, void *) = NULL;
-    if (fg && !(st0 & TS_BACKGROUND)) atomic_fetch_sub(&foreground, 1);
+    Object *in = t->internal; pthread_mutex_lock(&join_lock); const u32 st0 = FLD(in, off_state, u32); FLD(in, off_state, u32) = (st0 & ~(u32)(TS_WAIT | TS_UNSTARTED | TS_BACKGROUND)) | TS_STOPPED; FLD(in, off_ithread, void *) = NULL;
+    if (!t->main && !(st0 & (TS_BACKGROUND | TS_UNSTARTED))) atomic_fetch_sub(&foreground, 1);
     pthread_cond_broadcast(&join_cv); pthread_mutex_unlock(&join_lock);
     thread_free_(t);
 }
@@ -292,15 +292,16 @@ static i64 arr_pos(ClrThread *t, Array *x, Array *ix) {
     for (int i = 0; i < rk; i++) { const i64 v = (i64)ARR(ix, i32)[i] - (x->bounds ? x->bounds[rk + i] : 0); const i32 n = x->bounds ? x->bounds[i] : x->len; if ((u64)v >= (u64)n) throw_oor(t); k = k * n + v; } return k;
 }
 IC(a_getv) { Array *x = arr_arg(t, A(Object *, 0)); RET(Object *, arr_get(t, x, arr_pos(t, x, A(Array *, 1)))); }
-IC(a_setv) { Array *x = arr_arg(t, A(Object *, 0)); arr_set(t, x, arr_pos(t, x, A(Array *, 2)), A(Object *, 1)); }
+IC(a_setv) { Array *x = arr_arg(t, A(Object *, 0)); atomic_thread_fence(memory_order_release); arr_set(t, x, arr_pos(t, x, A(Array *, 2)), A(Object *, 1)); }
 IC(a_ggen) { Array *x = *A(Array **, 0); const i32 i = A(i32, 1); void *o = A(void *, 2); if (!x) throw_nre(t); if ((u32)i >= (u32)x->len) throw_oor(t); const u32 s = x->o.cls->elem->vsize; memcpy(o, x->data + (u64)i * s, s); }
-IC(a_sgen) { Array *x = *A(Array **, 0); const i32 i = A(i32, 1); void *o = A(void *, 2); if (!x) throw_nre(t); if ((u32)i >= (u32)x->len) throw_oor(t); const u32 s = x->o.cls->elem->vsize; memcpy(x->data + (u64)i * s, o, s); }
+IC(a_sgen) { Array *x = *A(Array **, 0); const i32 i = A(i32, 1); void *o = A(void *, 2); if (!x) throw_nre(t); if ((u32)i >= (u32)x->len) throw_oor(t); const u32 s = x->o.cls->elem->vsize; atomic_thread_fence(memory_order_release); memcpy(x->data + (u64)i * s, o, s); }
 IC(a_copy) {
     Array *s = A(Array *, 0), *d = A(Array *, 2); i64 si = A(i32, 1), di = A(i32, 3); const i64 n = A(i32, 4); if (!s || !d) throw_nre(t);
     Class *a1 = s->o.cls, *b1 = d->o.cls, *x = a1->elem, *y = b1->elem; bool ok = a1->rank == b1->rank;
     if (s->bounds) si -= s->bounds[a1->rank]; if (d->bounds) di -= d->bounds[b1->rank];
     if (si < 0 || di < 0 || n < 0 || si + n > s->len || di + n > d->len) ok = false;
     if (ok && x != y) { if (x->st == S_REF && y->st == S_REF && !x->is_vt && !y->is_vt) ok = cls_assignable(y, x); else { Class *p = x->is_enum ? x->elem : x, *q = y->is_enum ? y->elem : y; ok = p == q && x->is_vt && y->is_vt; } }
+    if (ok && y->has_refs) atomic_thread_fence(memory_order_release);
     if (ok) memmove(d->data + (u64)di * y->vsize, s->data + (u64)si * x->vsize, (u64)n * x->vsize);
     RET(i32, ok);
 }
@@ -317,7 +318,7 @@ IC(b_len) { Array *s = A(Array *, 0); Class *e = s->o.cls->elem; RET(i32, e->st 
 IC(b_cpy) { memmove(A(void *, 0), A(void *, 1), (size_t)A(i32, 2)); }
 IC(rt_zero) { memset(A(void *, 0), 0, A(u32, 1)); }
 IC(rt_move) { memmove(A(void *, 0), A(void *, 1), A(u32, 2)); }
-IC(rt_movewb) { const u32 n = A(u32, 2); Class *c = A(Class *, 3); cls_layout(c); memmove(A(void *, 0), A(void *, 1), (size_t)n * c->vsize); }
+IC(rt_movewb) { const u32 n = A(u32, 2); Class *c = A(Class *, 3); cls_layout(c); atomic_thread_fence(memory_order_release); memmove(A(void *, 0), A(void *, 1), (size_t)n * c->vsize); }
 IC(rt_ecvt) { // như _ecvt_s của Windows: n chữ số, làm tròn đúng; dấu chấm đứng sau *pd chữ số
     char *b = A(char *, 0), x[420]; const i32 cap = A(i32, 1); int n = A(i32, 3); double v = A(double, 2); int *pd = A(int *, 4), *ps = A(int *, 5); if (n < 1) n = 1; if (n > 380) n = 380; if (n >= cap) n = cap - 1; snprintf(x, sizeof x, "%.*e", n - 1, fabs(v)); int k = 0; const char *q = x; for (; *q && *q != 'e'; q++) if (*q != '.') b[k++] = *q; b[k] = 0; *ps = signbit(v) != 0; *pd = v == 0 ? 0 : atoi(q + 1) + 1;
 }
@@ -348,10 +349,10 @@ IC(gc_tomb) { if (!gc_tombstone) gc_tombstone = obj_new(t, K.object); RET(Object
 IC(gc_allocd) { extern i64 gc_thread_bytes(ClrThread *); RET(i64, gc_thread_bytes(t)); }
 IC(gc_total_) { if (A(i32, 0)) gc_collect(t); RET(i64, gc_total()); }
 extern _Atomic u32 gc_fin_pending; extern Object *gc_next_final(void); extern void gc_unfinalizable(Object *); extern void gc_finalizable(Object *);
-static pthread_mutex_t fin_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t fin_cv = PTHREAD_COND_INITIALIZER, fin_done = PTHREAD_COND_INITIALIZER; static u32 fin_req, fin_ack; static bool fin_on, fin_busy;
+static pthread_mutex_t fin_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t fin_cv = PTHREAD_COND_INITIALIZER, fin_done = PTHREAD_COND_INITIALIZER; static u32 fin_req, fin_ack; static bool fin_on, fin_busy; static ClrThread *fin_thread;
 extern Dom *clr_doms(void);
 static void fin_loop(void *x) {
-    (void)x; ClrThread *t = clr_attach(&self->cpu); Method *f = cls_method(K.object, "Finalize", 0);
+    (void)x; ClrThread *t = clr_attach(&self->cpu); fin_thread = t; Method *f = cls_method(K.object, "Finalize", 0);
     for (;;) {
         gc_leave(t); pthread_mutex_lock(&fin_m); while (fin_req == fin_ack) { fin_busy = false; pthread_cond_broadcast(&fin_done); pthread_cond_wait(&fin_cv, &fin_m); } fin_ack = fin_req; fin_busy = true; pthread_mutex_unlock(&fin_m); gc_enter(t);
         atomic_store(&gc_fin_pending, 0);
@@ -359,7 +360,7 @@ static void fin_loop(void *x) {
     }
 }
 void clr_fin_wake(void); void clr_fin_wake(void) { pthread_mutex_lock(&fin_m); fin_req++; const bool start = !fin_on; fin_on = true; fin_busy = true; pthread_cond_signal(&fin_cv); pthread_mutex_unlock(&fin_m); if (start) thread_start_host(fin_loop, NULL); }
-IC(gc_waitfin) { gc_leave(t); pthread_mutex_lock(&fin_m); struct timespec s; clock_gettime(CLOCK_REALTIME, &s); s.tv_sec += 10; while (fin_on && (fin_busy || fin_req != fin_ack)) if (pthread_cond_timedwait(&fin_done, &fin_m, &s)) break; pthread_mutex_unlock(&fin_m); gc_enter(t); }
+IC(gc_waitfin) { if (t == fin_thread) return; gc_leave(t); pthread_mutex_lock(&fin_m); struct timespec s; clock_gettime(CLOCK_REALTIME, &s); s.tv_sec += 10; while (fin_on && (fin_busy || fin_req != fin_ack)) if (pthread_cond_timedwait(&fin_done, &fin_m, &s)) break; pthread_mutex_unlock(&fin_m); gc_enter(t); }
 IC(gc_supp) { Object *o = A(Object *, 0); if (o && o->cls->has_final) gc_unfinalizable(o); }
 IC(gc_rereg) { Object *o = A(Object *, 0); if (o && o->cls->has_final) gc_finalizable(o); }
 IC(gh_target) { RET(Object *, gch_get(A(u64, 0))); }
@@ -377,14 +378,19 @@ IC(mo_synced) { Object *o = A(Object *, 0); RET(i32, (atomic_load(&o->lock) & 0x
 IC(mo_owner) { RET(i32, mon_owned(t, A(Object *, 0))); }
 IC(mo_pulse) { mon_pulse(t, A(Object *, 0), false); } IC(mo_pulseall) { mon_pulse(t, A(Object *, 0), true); } IC(mo_wait) { RET(i32, mon_wait(t, A(Object *, 0), A(i32, 1))); }
 static void nn(ClrThread *t, void *p) { if (unlikely(!p)) throw_nre(t); }
+#ifdef __aarch64__
+#define LOCKDMB atomic_thread_fence(memory_order_seq_cst) // xem clr_exec.c
+#else
+#define LOCKDMB (void)0
+#endif
 #define IL_OPS(s, T) \
-    IC(il_xchg##s) { T *p = A(T *, 0); nn(t, p); RET(T, __atomic_exchange_n(p, A(T, 1), __ATOMIC_SEQ_CST)); } \
-    IC(il_cas##s) { T *p = A(T *, 0), v = A(T, 1), e = A(T, 2); nn(t, p); __atomic_compare_exchange_n(p, &e, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); RET(T, e); } \
-    IC(il_add##s) { T *p = A(T *, 0); nn(t, p); RET(T, __atomic_add_fetch(p, A(T, 1), __ATOMIC_SEQ_CST)); } IC(il_inc##s) { T *p = A(T *, 0); nn(t, p); RET(T, __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST)); } IC(il_dec##s) { T *p = A(T *, 0); nn(t, p); RET(T, __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST)); }
+    IC(il_xchg##s) { T *p = A(T *, 0); nn(t, p); const T v = __atomic_exchange_n(p, A(T, 1), __ATOMIC_SEQ_CST); LOCKDMB; RET(T, v); } \
+    IC(il_cas##s) { T *p = A(T *, 0), v = A(T, 1), e = A(T, 2); nn(t, p); __atomic_compare_exchange_n(p, &e, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); LOCKDMB; RET(T, e); } \
+    IC(il_add##s) { T *p = A(T *, 0); nn(t, p); const T v = __atomic_add_fetch(p, A(T, 1), __ATOMIC_SEQ_CST); LOCKDMB; RET(T, v); } IC(il_inc##s) { T *p = A(T *, 0); nn(t, p); const T v = __atomic_add_fetch(p, 1, __ATOMIC_SEQ_CST); LOCKDMB; RET(T, v); } IC(il_dec##s) { T *p = A(T *, 0); nn(t, p); const T v = __atomic_sub_fetch(p, 1, __ATOMIC_SEQ_CST); LOCKDMB; RET(T, v); }
 IL_OPS(4, u32) IL_OPS(8, u64)
-IC(il_cas4b) { u32 *p = A(u32 *, 0), v = A(u32, 1), e = A(u32, 2); u8 *ok = A(u8 *, 3); nn(t, p); *ok = __atomic_compare_exchange_n(p, &e, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); RET(u32, e); }
-IC(il_caso) { Object **p = A(Object **, 0), *v = *A(Object **, 1), *e = *A(Object **, 2), **o = A(Object **, 3); nn(t, p); __atomic_compare_exchange_n(p, &e, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); *o = e; }
-IC(il_xchgo) { Object **p = A(Object **, 0), *v = *A(Object **, 1), **o = A(Object **, 2); nn(t, p); *o = __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); }
+IC(il_cas4b) { u32 *p = A(u32 *, 0), v = A(u32, 1), e = A(u32, 2); u8 *ok = A(u8 *, 3); nn(t, p); *ok = __atomic_compare_exchange_n(p, &e, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); LOCKDMB; RET(u32, e); }
+IC(il_caso) { Object **p = A(Object **, 0), *v = *A(Object **, 1), *e = *A(Object **, 2), **o = A(Object **, 3); nn(t, p); __atomic_compare_exchange_n(p, &e, v, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); LOCKDMB; *o = e; }
+IC(il_xchgo) { Object **p = A(Object **, 0), *v = *A(Object **, 1), **o = A(Object **, 2); nn(t, p); v = __atomic_exchange_n(p, v, __ATOMIC_SEQ_CST); LOCKDMB; *o = v; }
 IC(il_read) { u64 *p = A(u64 *, 0); nn(t, p); RET(u64, __atomic_load_n(p, __ATOMIC_SEQ_CST)); }
 IC(il_barrier) { atomic_thread_fence(memory_order_seq_cst); }
 #define VR(n, T, D) IC(vr_##n) { T *p = A(T *, 0); nn(t, p); RET(D, __atomic_load_n(p, __ATOMIC_ACQUIRE)); } IC(vw_##n) { T *p = A(T *, 0); nn(t, p); __atomic_store_n(p, A(T, 1), __ATOMIC_RELEASE); }
@@ -400,8 +406,9 @@ IC(th_start) {
     Object *in = FLD(th, off_internal, Object *); if (!(ist(in) & TS_UNSTARTED)) clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread is running or terminated; it cannot restart.");
     Start *s = calloc(1, sizeof *s); Array *k = arr_new(t, K.a_object, 4); Object *arg = FLD(th, fld_off(K.thread, "m_ThreadStartArg"), Object *); ARR(k, Object *)[3] = arg; s->arg = arg; ARR(k, Object *)[0] = th; ARR(k, Object *)[1] = in; ARR(k, Object *)[2] = d;
     s->th = th; s->in = in; s->start = d; s->h = gch_new(&k->o, 2); s->stack = FLD(in, fld_off(K.ithread, "stack_size"), i32); s->fg = !(ist(in) & TS_BACKGROUND); s->dom = t->dom;
-    pthread_mutex_lock(&join_lock); FLD(in, off_state, u32) &= ~(u32)TS_UNSTARTED; pthread_mutex_unlock(&join_lock); if (s->fg) atomic_fetch_add(&foreground, 1);
-    if (!thread_start_host(run_thread, s)) { if (s->fg) atomic_fetch_sub(&foreground, 1); clr_throw_new(t, "System", "OutOfMemoryException", "Failed to create a thread."); }
+    pthread_mutex_lock(&join_lock); if (!(ist(in) & TS_UNSTARTED)) { pthread_mutex_unlock(&join_lock); gch_free(s->h); free(s); clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread is running or terminated; it cannot restart."); }
+    FLD(in, off_state, u32) &= ~(u32)TS_UNSTARTED; if (!(ist(in) & TS_BACKGROUND)) atomic_fetch_add(&foreground, 1); pthread_mutex_unlock(&join_lock);
+    if (!thread_start_host(run_thread, s)) { pthread_mutex_lock(&join_lock); if (!(ist(in) & TS_BACKGROUND)) atomic_fetch_sub(&foreground, 1); FLD(in, off_state, u32) |= TS_STOPPED; pthread_cond_broadcast(&join_cv); pthread_mutex_unlock(&join_lock); gch_free(s->h); free(s); clr_throw_new(t, "System", "OutOfMemoryException", "Failed to create a thread."); }
     RET(i32, 1);
 }
 IC(th_join) {
@@ -423,7 +430,8 @@ IC(th_yield) { RET(i32, sched_yield() == 0); }
 IC(th_getname) { Object *in = A(Object *, 0); const u16 *p = FLD(in, fld_off(K.ithread, "name_chars"), u16 *); RET(String *, p ? str_u16(t, p, FLD(in, fld_off(K.ithread, "name_length"), i32)) : NULL); }
 IC(th_setname) { Object *in = A(Object *, 0); if (FLD(in, fld_off(K.ithread, "name_chars"), u16 *)) clr_throw_new(t, "System", "InvalidOperationException", "This property has already been set and cannot be modified."); const u16 *p = A(u16 *, 1); const i32 n = A(i32, 2); u16 *c = NULL; if (p) { c = malloc(2 * (size_t)n + 2); memcpy(c, p, 2 * (size_t)n); c[n] = 0; } free(FLD(in, fld_off(K.ithread, "name_chars"), u16 *)); FLD(in, fld_off(K.ithread, "name_chars"), u16 *) = c; FLD(in, fld_off(K.ithread, "name_length"), i32) = n; }
 IC(th_getstate) { RET(u32, ist(A(Object *, 0))); }
-static void bg_change(Object *in, u32 was) { const u32 now = ist(in); if (((was ^ now) & TS_BACKGROUND) && !(now & (TS_UNSTARTED | TS_STOPPED))) { ClrThread *x = FLD(in, off_ithread, ClrThread *); if (x && !x->main) { atomic_fetch_add(&foreground, now & TS_BACKGROUND ? -1 : 1); pthread_cond_broadcast(&join_cv); } } }
+// foreground = số luồng đã chạy, chưa dừng, không phải luồng nền, trừ luồng chính. Tính theo state chứ không theo ClrThread: IsBackground có thể được đặt khi luồng vừa Start còn chưa kịp gắn vào
+static void bg_change(Object *in, u32 was) { const u32 now = ist(in); if (((was ^ now) & TS_BACKGROUND) && !(now & (TS_UNSTARTED | TS_STOPPED))) { ClrThread *x = FLD(in, off_ithread, ClrThread *); if (!x || !x->main) { atomic_fetch_add(&foreground, now & TS_BACKGROUND ? -1 : 1); pthread_cond_broadcast(&join_cv); } } }
 IC(th_setstate) { Object *in = A(Object *, 0); pthread_mutex_lock(&join_lock); const u32 w = ist(in); FLD(in, off_state, u32) |= A(u32, 1); bg_change(in, w); pthread_mutex_unlock(&join_lock); }
 IC(th_clrstate) { Object *in = A(Object *, 0); pthread_mutex_lock(&join_lock); const u32 w = ist(in); FLD(in, off_state, u32) &= ~A(u32, 1); bg_change(in, w); pthread_mutex_unlock(&join_lock); }
 IC(th_getprio) { Object *in = FLD(A(Object *, 0), off_internal, Object *); RET(i32, in ? FLD(in, off_prio, i32) : 2); }
@@ -471,7 +479,8 @@ IC(th_abort) {
 IC(th_reset) { if (!atomic_load(&t->aborting) && !(atomic_load(&t->pend) & 1)) clr_throw_new(t, "System.Threading", "ThreadStateException", "Unable to reset abort because no abort was requested."); atomic_store(&t->aborting, 0); atomic_fetch_and(&t->pend, ~1u); t->abort_state = NULL; pthread_mutex_lock(&join_lock); FLD(t->internal, off_state, u32) &= ~128u; pthread_mutex_unlock(&join_lock); }
 IC(th_abstate) { RET(Object *, t->abort_state); }
 IC(th_susp) {
-    Object *volatile in = FLD(A(Object *, 0), off_internal, Object *); pthread_mutex_lock(&join_lock); ClrThread *x = live(in); if (!x || ist(in) & (TS_UNSTARTED | TS_STOPPED)) { pthread_mutex_unlock(&join_lock); clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread is not running; it cannot be suspended."); }
+    Object *volatile in = FLD(A(Object *, 0), off_internal, Object *); pthread_mutex_lock(&join_lock); ClrThread *x = live(in); while (!x && in && !(ist(in) & (TS_UNSTARTED | TS_STOPPED))) { pthread_mutex_unlock(&join_lock); gc_leave(t); usleep(100); gc_enter(t); pthread_mutex_lock(&join_lock); x = live(in); } // vừa Start, chưa kịp gắn
+    if (!x || ist(in) & (TS_UNSTARTED | TS_STOPPED)) { pthread_mutex_unlock(&join_lock); clr_throw_new(t, "System.Threading", "ThreadStateException", "Thread is not running; it cannot be suspended."); }
     FLD(in, off_state, u32) |= 2; atomic_fetch_or(&x->pend, 2); pthread_mutex_unlock(&join_lock); if (x == t) { clr_pend(t); return; }
     gc_leave(t); pthread_mutex_lock(&join_lock); struct timespec until; deadline(&until, 1000); while ((x = live(in)) && !(ist(in) & (64 | TS_STOPPED | TS_WAIT))) if (pthread_cond_timedwait(&join_cv, &join_lock, &until)) break; pthread_mutex_unlock(&join_lock); gc_enter(t);
 }
@@ -492,7 +501,7 @@ static void tp_work(void *x) {
         TpJob *j = tp_jobs; if (j) { if (!(tp_jobs = j->next)) tp_tail = &tp_jobs; } else tp_want--;
         tp_progress++; pthread_mutex_unlock(&tp_m); gc_enter(t);
         if (j) { j->fn(t, j->arg); free(j); } else { u64 v = 0; Object *e = clr_invoke_catch(t, cb, NULL, &v); if (e && !tp_quiet(e)) clr_unhandled(t, e); }
-        FLD(t->internal, off_state, u32) = TS_BACKGROUND; { static u32 on, ol; if (!on) { on = fld_off(K.ithread, "name_chars"); ol = fld_off(K.ithread, "name_length"); } u16 *q = FLD(t->internal, on, u16 *); if (q) { free(q); FLD(t->internal, on, u16 *) = NULL; FLD(t->internal, ol, i32) = 0; } } // tên chỉ giữ trong một việc
+        pthread_mutex_lock(&join_lock); { const u32 w = ist(t->internal); FLD(t->internal, off_state, u32) = TS_BACKGROUND; bg_change(t->internal, w); } pthread_mutex_unlock(&join_lock); { static u32 on, ol; if (!on) { on = fld_off(K.ithread, "name_chars"); ol = fld_off(K.ithread, "name_length"); } u16 *q = FLD(t->internal, on, u16 *); if (q) { free(q); FLD(t->internal, on, u16 *) = NULL; FLD(t->internal, ol, i32) = 0; } } // tên chỉ giữ trong một việc
         gc_leave(t); pthread_mutex_lock(&tp_m);
     }
     tp_n--; pthread_mutex_unlock(&tp_m); gc_enter(t); thread_free_(t);
@@ -821,7 +830,7 @@ void clr_main(Cpu *c) {
     tp_min = tp_iomin = (i32)sysconf(_SC_NPROCESSORS_ONLN);
     gc_init(); exec_setup();
     if (!(corlib = image_by_name("mscorlib", NULL))) { fprintf(stderr, "vigil-clr: không thấy mscorlib.dll của Mono ở C:\\windows\\mono\\mono-2.0\\lib\\mono\\4.5\n"); process_exit(0x80131700u); }
-    known();
+    known(); { extern void gc_classes(void); gc_classes(); }
     char host[4096]; if (!path_host(main_module->path, host, sizeof host)) die("clr: không thấy %s", main_module->path);
     ClrThread *t = clr_attach(c); t->main = true; FLD(t->internal, off_state, u32) = 0;
     Object *d = obj_new(t, K.appdomain); domain = d; gc_root(&domain); { extern void dom_boot(Object *); dom_boot(d); } { Field *f = cls_field(K.appdomain, "default_domain"); if (f) *(Object **)static_addr(t, f) = d; }

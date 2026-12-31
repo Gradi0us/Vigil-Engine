@@ -43,8 +43,17 @@ static inline void save_regs(u64 *r) {
 #error máy chưa hỗ trợ
 #endif
 }
+static inline void *stack_top(void) { // đúng đỉnh ngăn xếp: trên ARM64 thanh ghi cất trong khung nằm dưới mọi biến cục bộ, lấy địa chỉ một biến thì quét sót
+    void *p;
+#if defined __x86_64__
+    __asm__ volatile("movq %%rsp,%0" : "=r"(p));
+#else
+    __asm__ volatile("mov %0,sp" : "=r"(p));
+#endif
+    return p;
+}
 static void park(ClrThread *t) { // đứng chờ tới khi lượt GC này xong
-    const int e = errno; u8 here; t->host_sp = &here;
+    const int e = errno; t->host_sp = stack_top();
     for (;;) {
         const u32 ep = atomic_load(&running); // running mang số lượt: lượt sau bắt đầu ngay khi lượt này vừa xong thì futex không ngủ lại
         if (!ep) break;
@@ -62,7 +71,7 @@ static void on_park(int sig) {
     if (atomic_load_explicit(&t->in_alloc, memory_order_relaxed)) { atomic_store(&t->park_req, 1); return; }
     park(t);
 }
-__attribute__((noinline)) void gc_leave(ClrThread *t) { u8 here; save_regs(t->regs); t->host_sp = &here; atomic_store(&t->native, 1); }
+__attribute__((noinline)) void gc_leave(ClrThread *t) { save_regs(t->regs); t->host_sp = stack_top(); atomic_store(&t->native, 1); }
 __attribute__((noinline)) void gc_enter(ClrThread *t) {
     for (;;) {
         atomic_store(&t->native, 0);
@@ -184,7 +193,7 @@ void gc_root(void *slot) {
 typedef struct { Object *o; u8 kind, used; u32 next; } GcH;
 enum { GCH_CHUNK = 4096 };
 static GcH *gch[4096]; static u32 ngch, gch_free_list; static pthread_mutex_t gch_lock = PTHREAD_MUTEX_INITIALIZER;
-static GcH *gch_at(u64 h) { const u64 i = h / 4 - 1; return i < ngch ? &gch[i / GCH_CHUNK][i % GCH_CHUNK] : NULL; }
+static GcH *gch_at(u64 h) { const u64 i = h / 4 - 1; return i < __atomic_load_n(&ngch, __ATOMIC_ACQUIRE) ? &gch[i / GCH_CHUNK][i % GCH_CHUNK] : NULL; }
 int gch_kind(u64 h); int gch_kind(u64 h) { GcH *g = h ? gch_at(h) : NULL; return g && g->used ? g->kind : -1; }
 u64 gch_new(Object *o, int kind) {
     pthread_mutex_lock(&gch_lock); u32 i;
@@ -196,7 +205,8 @@ u64 gch_new(Object *o, int kind) {
 }
 Object *gch_get(u64 h) { GcH *g = gch_at(h); return g && g->used ? g->o : NULL; }
 void gch_set(u64 h, Object *o) { GcH *g = gch_at(h); if (g) g->o = o; }
-void gch_free(u64 h) { GcH *g = gch_at(h); if (!g || !g->used) return; pthread_mutex_lock(&gch_lock); g->used = 0; g->o = NULL; g->next = gch_free_list; gch_free_list = (u32)(h / 4); pthread_mutex_unlock(&gch_lock); }
+void gch_free(u64 h) { GcH *g = gch_at(h); if (!g) return; pthread_mutex_lock(&gch_lock); if (g->used) { g->used = 0; g->o = NULL; g->next = gch_free_list; gch_free_list = (u32)(h / 4); } // hai luồng cùng thả một handle thì chỉ một lần có tác dụng
+    pthread_mutex_unlock(&gch_lock); }
 
 // ---- finalizer và ephemeron ----
 typedef struct { Object **v; u32 n, cap; } OVec;
@@ -209,7 +219,10 @@ Object *gc_next_final(void); Object *gc_next_final(void) { pthread_mutex_lock(&f
 void gc_ephemerons(Array *a) { pthread_mutex_lock(&fin_lock); ov_add(&ephs, &a->o); pthread_mutex_unlock(&fin_lock); }
 
 // ---- đánh dấu ----
-static Object **mstack; static u64 mtop; static Class *eph_class;
+static Object **mstack; static u64 mtop; static Class *eph_class, *crit_class;
+void gc_classes(void); void gc_classes(void) { // tìm sẵn lúc khởi động: tìm trong lúc GC thì phải xin clr_lock, mà luồng đang giữ clr_lock có thể đang đợi heap_lock hay đã bị dừng
+    eph_class = cls_get("System.Runtime.CompilerServices", "Ephemeron"); crit_class = cls_get("System.Runtime.ConstrainedExecution", "CriticalFinalizerObject");
+}
 static inline void mark(Object *o) {
     if (!o) return;
     const u64 i = MIDX(o); const u64 bit = 1ull << (i & 63); u64 *w = &marks[i >> 6];
@@ -254,9 +267,8 @@ static void eph_mark(void) { // khoá còn sống giữ giá trị; phải chạ
     }
 }
 static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ heap_lock
-    u8 here; save_regs(self_->regs); self_->host_sp = &here; const double t0 = clr_trace ? now() : 0;
+    save_regs(self_->regs); self_->host_sp = stack_top(); const double t0 = clr_trace ? now() : 0;
     if (!mstack) { mstack = mmap(NULL, heap_max / 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0); if (mstack == MAP_FAILED) die("clr: không xin được ngăn xếp đánh dấu"); }
-    if (!eph_class) eph_class = cls_get("System.Runtime.CompilerServices", "Ephemeron");
     // các khoá mà GC cần cũng phải lấy trước khi dừng luồng khác
     pthread_mutex_lock(&threads_lock); pthread_mutex_lock(&roots_lock); pthread_mutex_lock(&gch_lock); pthread_mutex_lock(&fin_lock);
     extern pthread_mutex_t str_lock; pthread_mutex_lock(&str_lock);
@@ -290,7 +302,7 @@ static __attribute__((noinline)) void collect(ClrThread *self_) { // đang giữ
     // con trỏ yếu ngắn hạn mất trước khi finalizer làm sống lại
     for (u32 i = 0; i < ngch; i++) { GcH *g = &gch[i / GCH_CHUNK][i % GCH_CHUNK]; if (g->used && g->kind == 0 && g->o && !MARKED(g->o)) g->o = NULL; }
     { u32 k = 0, q0 = fqueue.n; for (u32 i = 0; i < finalizable.n; i++) { Object *o = finalizable.v[i]; if (MARKED(o)) finalizable.v[k++] = o; else ov_add(&fqueue, o); } finalizable.n = k;
-      { static Class *crit; if (!crit) crit = image_find(corlib, "System.Runtime.ConstrainedExecution", "CriticalFinalizerObject"); u32 a = q0; for (u32 i = q0; crit && i < fqueue.n; i++) if (cls_is(fqueue.v[i]->cls, crit)) { Object *o = fqueue.v[i]; fqueue.v[i] = fqueue.v[a]; fqueue.v[a++] = o; } } // lấy từ cuối: loại Critical chạy sau cùng
+      { Class *const crit = crit_class; u32 a = q0; for (u32 i = q0; crit && i < fqueue.n; i++) if (cls_is(fqueue.v[i]->cls, crit)) { Object *o = fqueue.v[i]; fqueue.v[i] = fqueue.v[a]; fqueue.v[a++] = o; } } // lấy từ cuối: loại Critical chạy sau cùng
       for (u32 i = q0; i < fqueue.n; i++) mark(fqueue.v[i]); drain(); eph_mark(); if (fqueue.n) atomic_store(&gc_fin_pending, 1); }
     { u32 k = 0; for (u32 i = 0; i < ephs.n; i++) if (MARKED(ephs.v[i])) { Array *a = (Array *)ephs.v[i]; Object **v = ARR(a, Object *); for (i32 q = 0; q < a->len; q++) if (v[2 * q] && v[2 * q] != gc_tombstone && !MARKED(v[2 * q])) { v[2 * q] = gc_tombstone; v[2 * q + 1] = NULL; } ephs.v[k++] = ephs.v[i]; } ephs.n = k; }
     for (u32 i = 0; i < ngch; i++) { GcH *g = &gch[i / GCH_CHUNK][i % GCH_CHUNK]; if (g->used && g->kind == 1 && g->o && !MARKED(g->o)) g->o = NULL; }

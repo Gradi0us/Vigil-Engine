@@ -260,7 +260,7 @@ typedef struct Thunk { u8 code[32]; Method *com; u64 h; Class *c; Plan *pl; stru
 static Thunk *th_tab[1024]; static u8 *th_mem, *th_end;
 static u64 hr_of(ClrThread *t, Object *x) { (void)t; return cls_is(x->cls, K.exception) ? FLD(x, K.x_hr, u32) : 0x80131500u; }
 static u8 *thunk_room(ClrThread *t); static void thunk_code(Thunk *k);
-static u64 enter_managed(Cpu *c) { // delegate, hoặc phương thức của giao diện COM do lớp .NET cài đặt (k->com)
+static u64 enter_managed_(Cpu *c) { // delegate, hoặc phương thức của giao diện COM do lớp .NET cài đặt (k->com)
     Thunk *k = (Thunk *)c->r[R11]; bool fresh = clr_self == NULL; ClrThread *t = clr_attach(c); if (!fresh) gc_enter(t); const int me = k->com != NULL; Object *volatile d = me ? ccw_object(arg(c, 0)) : gch_get(k->h); Plan *pl = k->pl; if (!d) { fprintf(stderr, "vigil-clr: gọi %s đã bị thu hồi\n", me ? "đối tượng COM" : "delegate"); process_exit(0xC0000005u); }
     Method *inv = me ? itf_find(d->cls, k->com) : k->c->invoke; u64 av[128]; u8 *q = (u8 *)av; *(u64 *)q = (u64)d + inv->thisadj; q += 8; mth_sig(inv);
     const bool retptr = pl->ret.k == MK_VT && !pl->hresult && !(pl->ret.size == 1 || pl->ret.size == 2 || pl->ret.size == 4 || pl->ret.size == 8); int n = me + retptr; struct { u8 *nat; Object *box; } rf[64]; Array *volatile keep = arr_new(t, K.a_object, pl->np); u64 rp = arg(c, me);
@@ -286,6 +286,12 @@ static u64 enter_managed(Cpu *c) { // delegate, hoặc phương thức của gia
     u64 rv = rbuf[0]; const MKind *p = &pl->ret; V128 fx = { 0 }; if (pl->hresult) { if (p->k != MK_VOID) { u8 *o = (u8 *)arg(c, n); if (o) one_out(t, p, (u8 *)rbuf, o); } gc_leave(t); return 0; }
     switch (p->k) { case MK_VOID: rv = 0; break; case MK_F4: fx.d[0] = (u32)rv; break; case MK_F8: fx.q[0] = rv; break; case MK_DATE: fx.q[0] = date_out(t, rv); break; case MK_BOOL4: case MK_BOOL1: rv = (u8)rv != 0; break; case MK_VARBOOL: rv = (u8)rv ? 0xffff : 0; break; case MK_VT: { u64 o = 0; if (retptr) { marsh_to_native(t, p->c, (u8 *)rbuf, (u8 *)rp); rv = rp; } else { marsh_to_native(t, p->c, (u8 *)rbuf, (u8 *)&o); rv = o; } break; } case MK_RAW: case MK_CHAR2: case MK_CHAR1: break; default: { u64 o = 0; one_out(t, p, (u8 *)rbuf, (u8 *)&o); rv = o; } }
     gc_leave(t); if (reg_kind(p)) c->x[0] = fx; return rv;
+}
+static u64 enter_managed(Cpu *c) { // lời gọi lồng nhau ghi đè regs, host_sp của lần rời mã .NET bên ngoài: trả lại, không thì con trỏ mà bên ngoài chỉ giữ trong thanh ghi bị quét sót
+    ClrThread *const t = clr_self; u64 keep[12]; void *sp = NULL; if (t) { memcpy(keep, t->regs, sizeof keep); sp = t->host_sp; }
+    const u64 v = enter_managed_(c);
+    if (t && atomic_load(&t->native)) { memcpy(t->regs, keep, sizeof keep); atomic_signal_fence(memory_order_seq_cst); t->host_sp = sp; }
+    return v;
 }
 u64 dlg_to_native(ClrThread *t, Object *d) {
     if (!d) return 0; Method *m = FLD(d, K.d_method, Method *); if (m && m->is_pinvoke && m->native && !FLD(d, K.d_list, Object *) && m->cls->is_dlg) return ((Plan *)m->native)->fn; // vốn đã là hàm Windows
