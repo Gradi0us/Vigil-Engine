@@ -1,0 +1,86 @@
+// Khu input: tay cầm khi không cắm gì (XInput, joy*), DirectInput bàn phím và chuột, danh sách thiết bị nhập thô.
+#define COBJMACROS
+#define INITGUID
+#define DIRECTINPUT_VERSION 0x0800
+#include "../probe.h"
+#include <mmsystem.h>
+#include <dinput.h>
+#include <xinput.h>
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "uuid.lib")
+#pragma comment(lib, "dinput8.lib")
+
+typedef DWORD (WINAPI *GetStateFn)(DWORD, XINPUT_STATE *); typedef DWORD (WINAPI *SetStateFn)(DWORD, XINPUT_VIBRATION *); typedef DWORD (WINAPI *CapsFn)(DWORD, DWORD, XINPUT_CAPABILITIES *); typedef void (WINAPI *EnableFn)(BOOL); typedef DWORD (WINAPI *BatteryFn)(DWORD, BYTE, XINPUT_BATTERY_INFORMATION *); typedef DWORD (WINAPI *StrokeFn)(DWORD, DWORD, PXINPUT_KEYSTROKE); typedef DWORD (WINAPI *AudioFn)(DWORD, LPWSTR, UINT *, LPWSTR, UINT *);
+static void xinput(const char *dll) {
+    HMODULE m = LoadLibraryA(dll); char b[80]; DWORD i; XINPUT_STATE s; XINPUT_VIBRATION v = { 0, 0 }; XINPUT_CAPABILITIES c; XINPUT_BATTERY_INFORMATION bat; XINPUT_KEYSTROKE k; GetStateFn gs; SetStateFn ss; CapsFn gc; EnableFn en; BatteryFn gb; StrokeFn ks; AudioFn au;
+#define N(x) (snprintf(b, sizeof b, "%s %s", dll, x), b)
+    P_NUM(N("loads"), m != NULL); if (!m) return;
+    gs = (GetStateFn)(void *)GetProcAddress(m, "XInputGetState"); ss = (SetStateFn)(void *)GetProcAddress(m, "XInputSetState"); gc = (CapsFn)(void *)GetProcAddress(m, "XInputGetCapabilities"); en = (EnableFn)(void *)GetProcAddress(m, "XInputEnable"); gb = (BatteryFn)(void *)GetProcAddress(m, "XInputGetBatteryInformation"); ks = (StrokeFn)(void *)GetProcAddress(m, "XInputGetKeystroke"); au = (AudioFn)(void *)GetProcAddress(m, "XInputGetAudioDeviceIds");
+    P_NUM(N("has GetState"), gs != NULL); P_NUM(N("has SetState"), ss != NULL); P_NUM(N("has GetCapabilities"), gc != NULL); P_NUM(N("has Enable"), en != NULL); P_NUM(N("has Battery"), gb != NULL); P_NUM(N("has Keystroke"), ks != NULL); P_NUM(N("has AudioIds"), au != NULL); P_NUM(N("has ordinal 100"), GetProcAddress(m, (LPCSTR)(LONG_PTR)100) != NULL); P_NUM(N("has DSoundGuids"), GetProcAddress(m, "XInputGetDSoundAudioDeviceGuids") != NULL);
+    if (!gs || !ss || !gc) return;
+    for (i = 0; i < 5; i++) { char q[24]; memset(&s, 0xcc, sizeof s); snprintf(q, sizeof q, "GetState %lu", i); P_NUM(N(q), gs(i, &s)); }
+    if (gs(0, &s) == ERROR_SUCCESS) { P_SKIP("no controller"); return; }
+    P_NUM(N("SetState 0"), ss(0, &v)); P_NUM(N("SetState 9"), ss(9, &v)); P_NUM(N("GetCapabilities 0"), gc(0, 0, &c)); P_NUM(N("GetCapabilities gamepad"), gc(0, XINPUT_FLAG_GAMEPAD, &c)); P_NUM(N("GetCapabilities bad flag"), gc(0, 0x40, &c)); P_NUM(N("GetCapabilities 4"), gc(4, 0, &c));
+    if (gb) { memset(&bat, 7, sizeof bat); P_NUM(N("Battery"), gb(0, BATTERY_DEVTYPE_GAMEPAD, &bat)); P_NUM(N("Battery bad type"), gb(0, 9, &bat)); }
+    if (ks) { P_NUM(N("Keystroke 0"), ks(0, 0, &k)); P_NUM(N("Keystroke any"), ks(XUSER_INDEX_ANY, 0, &k)); P_NUM(N("Keystroke 7"), ks(7, 0, &k)); }
+    if (au) { UINT n1 = 0, n2 = 0; P_NUM(N("AudioIds"), au(0, NULL, &n1, NULL, &n2)); } if (en) { en(FALSE); P_NUM(N("GetState while disabled"), gs(0, &s)); en(TRUE); }
+}
+static void t_xinput14(void) { xinput("xinput1_4.dll"); }
+static void t_xinput910(void) { xinput("xinput9_1_0.dll"); }
+static void t_joy(void) {
+    JOYINFO j; JOYINFOEX e; JOYCAPSW c; memset(&e, 0, sizeof e); e.dwSize = sizeof e; e.dwFlags = JOY_RETURNALL; P_NUM("joyGetNumDevs", joyGetNumDevs()); if (joyGetPosEx(0, &e) == JOYERR_NOERROR) { P_SKIP("joy"); return; }
+    P_NUM("joyGetPosEx 0", joyGetPosEx(0, &e)); P_NUM("joyGetPos 0", joyGetPos(0, &j)); P_NUM("joyGetPosEx 99", joyGetPosEx(99, &e)); P_NUM("joyGetPosEx null", joyGetPosEx(0, NULL)); e.dwSize = 3; P_NUM("joyGetPosEx bad size", joyGetPosEx(0, &e)); P_NUM("joyGetDevCaps 0", joyGetDevCapsW(0, &c, sizeof c)); P_NUM("joyGetDevCaps 99", joyGetDevCapsW(99, &c, sizeof c)); P_NUM("joyGetDevCaps size", joyGetDevCapsW(0, &c, 1)); { UINT t = 1234; P_NUM("joyGetThreshold", joyGetThreshold(0, &t)); } P_NUM("joyReleaseCapture", joyReleaseCapture(0));
+}
+
+typedef struct { int n, kb, mouse, pad, bad; } Found;
+static BOOL CALLBACK found_cb(LPCDIDEVICEINSTANCEW d, LPVOID p) { Found *f = (Found *)p; const int t = GET_DIDEVICE_TYPE(d->dwDevType); f->n++; if (t == DI8DEVTYPE_KEYBOARD) f->kb++; else if (t == DI8DEVTYPE_MOUSE) f->mouse++; else if (t >= DI8DEVTYPE_JOYSTICK && t <= DI8DEVTYPE_1STPERSON) f->pad++; if (d->dwSize != sizeof *d) f->bad++; return DIENUM_CONTINUE; }
+static int objs, buttons_seen, axes_seen; static DWORD first_type;
+static BOOL CALLBACK obj_cb(LPCDIDEVICEOBJECTINSTANCEW o, LPVOID p) { (void)p; if (!objs++) first_type = o->dwType; if (o->dwType & DIDFT_AXIS) axes_seen++; if (o->dwType & DIDFT_BUTTON) buttons_seen++; return DIENUM_CONTINUE; }
+static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+static HWND mk(void) { WNDCLASSW c; memset(&c, 0, sizeof c); c.lpfnWndProc = proc; c.hInstance = GetModuleHandleW(NULL); c.lpszClassName = L"VigilProbeDI"; RegisterClassW(&c); return CreateWindowExW(WS_EX_TOPMOST, L"VigilProbeDI", L"di", WS_POPUP | WS_VISIBLE, 100, 100, 200, 100, NULL, NULL, c.hInstance, NULL); }
+static void run(DWORD ms) { const DWORD t = GetTickCount(); MSG m; while (GetTickCount() - t < ms) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(2); } }
+
+static void t_dinput(void) {
+    IDirectInput8W *di = NULL; void *x = NULL; Found f; IDirectInputDevice8W *d = NULL; const HINSTANCE me = GetModuleHandleW(NULL);
+    P_HR("create old version", DirectInput8Create(me, 0x0700, &IID_IDirectInput8W, &x, NULL)); P_HR("create future version", DirectInput8Create(me, 0x0900, &IID_IDirectInput8W, &x, NULL)); P_HR("create null instance", DirectInput8Create(NULL, 0x0800, &IID_IDirectInput8W, &x, NULL)); P_HR("create null out", DirectInput8Create(me, 0x0800, &IID_IDirectInput8W, NULL, NULL)); P_HR("create bad iid", DirectInput8Create(me, 0x0800, &IID_IDirectInputDevice8W, &x, NULL));
+    P_HR("create", DirectInput8Create(me, 0x0800, &IID_IDirectInput8W, (void **)&di, NULL)); if (!di) return;
+    memset(&f, 0, sizeof f); P_HR("EnumDevices all", IDirectInput8_EnumDevices(di, DI8DEVCLASS_ALL, found_cb, &f, DIEDFL_ATTACHEDONLY)); P_NUM("found keyboard", f.kb > 0); P_NUM("found mouse", f.mouse > 0); P_NUM("bad struct size", f.bad); if (!f.pad) P_NUM("no pads", 0); else P_SKIP("no pads");
+    memset(&f, 0, sizeof f); P_HR("EnumDevices keyboard", IDirectInput8_EnumDevices(di, DI8DEVCLASS_KEYBOARD, found_cb, &f, DIEDFL_ALLDEVICES)); P_NUM("only keyboards", f.n == f.kb); P_HR("EnumDevices bad class", IDirectInput8_EnumDevices(di, 77, found_cb, &f, 0)); P_HR("EnumDevices null callback", IDirectInput8_EnumDevices(di, DI8DEVCLASS_ALL, NULL, NULL, 0));
+    P_HR("status keyboard", IDirectInput8_GetDeviceStatus(di, &GUID_SysKeyboard)); P_HR("status unknown", IDirectInput8_GetDeviceStatus(di, &IID_IUnknown)); P_HR("CreateDevice unknown", IDirectInput8_CreateDevice(di, &IID_IUnknown, &d, NULL)); P_HR("CreateDevice null out", IDirectInput8_CreateDevice(di, &GUID_SysKeyboard, NULL, NULL));
+    { IDirectInput8A *a = NULL; P_HR("QI ansi", IDirectInput8_QueryInterface(di, &IID_IDirectInput8A, (void **)&a)); if (a) IDirectInput8_Release(a); } P_NUM("Release", IDirectInput8_Release(di));
+}
+static DIPROPDWORD prop(DWORD v) { DIPROPDWORD p; memset(&p, 0, sizeof p); p.diph.dwSize = sizeof p; p.diph.dwHeaderSize = sizeof p.diph; p.diph.dwHow = DIPH_DEVICE; p.dwData = v; return p; }
+static void send_key(WORD scan, DWORD f) { INPUT i; memset(&i, 0, sizeof i); i.type = INPUT_KEYBOARD; i.ki.wScan = scan; i.ki.dwFlags = KEYEVENTF_SCANCODE | f; SendInput(1, &i, sizeof i); }
+static void t_keyboard(void) {
+    IDirectInput8W *di = NULL; IDirectInputDevice8W *d = NULL; BYTE st[256]; DIDEVCAPS c; DIDEVICEOBJECTDATA o[16]; DWORD n; DIPROPDWORD p; HWND h = mk(); DIDEVICEINSTANCEW inf; run(100);
+    if (DirectInput8Create(GetModuleHandleW(NULL), 0x0800, &IID_IDirectInput8W, (void **)&di, NULL) || IDirectInput8_CreateDevice(di, &GUID_SysKeyboard, &d, NULL)) { P_SKIP("keyboard"); return; }
+    P_HR("Acquire no format", IDirectInputDevice8_Acquire(d)); P_HR("GetDeviceState not acquired", IDirectInputDevice8_GetDeviceState(d, 256, st)); P_HR("SetDataFormat null", IDirectInputDevice8_SetDataFormat(d, NULL)); P_HR("SetDataFormat", IDirectInputDevice8_SetDataFormat(d, &c_dfDIKeyboard));
+    P_HR("coop no flags", IDirectInputDevice8_SetCooperativeLevel(d, h, 0)); P_HR("coop both", IDirectInputDevice8_SetCooperativeLevel(d, h, DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE | DISCL_FOREGROUND)); P_HR("coop bad hwnd", IDirectInputDevice8_SetCooperativeLevel(d, (HWND)(LONG_PTR)0x7ffffff0, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND)); P_HR("coop null background", IDirectInputDevice8_SetCooperativeLevel(d, NULL, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND)); P_HR("coop exclusive background", IDirectInputDevice8_SetCooperativeLevel(d, h, DISCL_EXCLUSIVE | DISCL_BACKGROUND)); P_HR("coop", IDirectInputDevice8_SetCooperativeLevel(d, h, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND));
+    memset(&c, 0, sizeof c); c.dwSize = sizeof c; P_HR("GetCapabilities", IDirectInputDevice8_GetCapabilities(d, &c)); P_HR("caps type", c.dwDevType & 0xff); P_NUM("caps axes", c.dwAxes); P_NUM("caps buttons>0", c.dwButtons > 0); P_NUM("caps attached", (c.dwFlags & DIDC_ATTACHED) != 0); c.dwSize = 3; P_HR("GetCapabilities bad size", IDirectInputDevice8_GetCapabilities(d, &c)); memset(&inf, 0, sizeof inf); inf.dwSize = sizeof inf; P_HR("GetDeviceInfo", IDirectInputDevice8_GetDeviceInfo(d, &inf)); P_NUM("info guid", IsEqualGUID(&inf.guidInstance, &GUID_SysKeyboard)); P_NUM("info has name", inf.tszInstanceName[0] != 0);
+    n = 16; P_HR("buffered before size", IDirectInputDevice8_Acquire(d)); P_HR("Acquire again", IDirectInputDevice8_Acquire(d)); P_HR("GetDeviceData no buffer", IDirectInputDevice8_GetDeviceData(d, sizeof *o, o, &n, 0)); p = prop(8); P_HR("SetProperty while acquired", IDirectInputDevice8_SetProperty(d, DIPROP_BUFFERSIZE, &p.diph)); P_HR("SetDataFormat while acquired", IDirectInputDevice8_SetDataFormat(d, &c_dfDIKeyboard)); P_HR("Unacquire", IDirectInputDevice8_Unacquire(d)); P_HR("Unacquire again", IDirectInputDevice8_Unacquire(d)); P_HR("SetProperty buffer", IDirectInputDevice8_SetProperty(d, DIPROP_BUFFERSIZE, &p.diph)); p.dwData = 0; P_HR("GetProperty buffer", IDirectInputDevice8_GetProperty(d, DIPROP_BUFFERSIZE, &p.diph)); P_NUM("buffer", p.dwData); P_HR("GetProperty deadzone on keyboard", IDirectInputDevice8_GetProperty(d, DIPROP_DEADZONE, &p.diph)); P_HR("Acquire buffered", IDirectInputDevice8_Acquire(d)); P_HR("Poll", IDirectInputDevice8_Poll(d)); P_HR("GetDeviceState wrong size", IDirectInputDevice8_GetDeviceState(d, 100, st)); P_HR("GetDeviceState", IDirectInputDevice8_GetDeviceState(d, 256, st)); n = 16; P_HR("GetDeviceData empty", IDirectInputDevice8_GetDeviceData(d, sizeof *o, o, &n, 0)); P_NUM("n empty", n); P_HR("GetDeviceData bad size", IDirectInputDevice8_GetDeviceData(d, 5, o, &n, 0));
+    SetForegroundWindow(h); run(50); if (GetForegroundWindow() != h) P_SKIP("keyboard input"); else {
+        send_key(0x1e, 0); run(80); IDirectInputDevice8_GetDeviceState(d, 256, st); P_NUM("A down", st[DIK_A]); P_NUM("S down", st[DIK_S]); send_key(0x1e, KEYEVENTF_KEYUP); send_key(0x48, KEYEVENTF_EXTENDEDKEY); run(80); IDirectInputDevice8_GetDeviceState(d, 256, st); P_NUM("A up", st[DIK_A]); P_NUM("up arrow", st[DIK_UP]); P_NUM("numpad8 not", st[DIK_NUMPAD8]); send_key(0x48, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP); run(80);
+        n = 16; P_HR("GetDeviceData peek", IDirectInputDevice8_GetDeviceData(d, sizeof *o, o, &n, DIGDD_PEEK)); P_NUM("peek n", n); n = 16; P_HR("GetDeviceData read", IDirectInputDevice8_GetDeviceData(d, sizeof *o, o, &n, 0)); P_NUM("read n", n); if (n >= 3) { P_NUM("ev0 ofs", o[0].dwOfs); P_NUM("ev0 data", o[0].dwData); P_NUM("ev1 data", o[1].dwData); P_NUM("ev2 ofs", o[2].dwOfs); P_NUM("sequence grows", o[1].dwSequence > o[0].dwSequence); }
+        { int i; for (i = 0; i < 8; i++) { send_key(0x1f, 0); send_key(0x1f, KEYEVENTF_KEYUP); } run(100); n = 16; P_HR("overflow", IDirectInputDevice8_GetDeviceData(d, sizeof *o, o, &n, 0)); P_NUM("overflow n", n); }
+    }
+    objs = buttons_seen = axes_seen = 0; P_HR("EnumObjects", IDirectInputDevice8_EnumObjects(d, obj_cb, NULL, DIDFT_ALL)); P_NUM("only buttons", objs > 0 && !axes_seen && buttons_seen == objs); P_HR("GetDeviceState after unacquire", (IDirectInputDevice8_Unacquire(d), IDirectInputDevice8_GetDeviceState(d, 256, st))); { HANDLE e = CreateEventW(NULL, FALSE, FALSE, NULL); P_HR("SetEventNotification", IDirectInputDevice8_SetEventNotification(d, e)); P_HR("SetEventNotification null", IDirectInputDevice8_SetEventNotification(d, NULL)); CloseHandle(e); } P_NUM("Release device", IDirectInputDevice8_Release(d)); IDirectInput8_Release(di); DestroyWindow(h);
+}
+static void t_mouse(void) {
+    IDirectInput8W *di = NULL; IDirectInputDevice8W *d = NULL; DIMOUSESTATE2 m; DIDEVCAPS c; DIPROPDWORD p; DIPROPRANGE r; HWND h = mk(); INPUT i; run(100);
+    if (DirectInput8Create(GetModuleHandleW(NULL), 0x0800, &IID_IDirectInput8W, (void **)&di, NULL) || IDirectInput8_CreateDevice(di, &GUID_SysMouse, &d, NULL)) { P_SKIP("mouse"); return; }
+    P_HR("SetDataFormat", IDirectInputDevice8_SetDataFormat(d, &c_dfDIMouse2)); P_HR("coop", IDirectInputDevice8_SetCooperativeLevel(d, h, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND)); memset(&c, 0, sizeof c); c.dwSize = sizeof c; IDirectInputDevice8_GetCapabilities(d, &c); P_HR("type", c.dwDevType & 0xff); P_NUM("axes>=2", c.dwAxes >= 2); p = prop(0); P_HR("axis mode get", IDirectInputDevice8_GetProperty(d, DIPROP_AXISMODE, &p.diph)); P_NUM("axis mode relative", p.dwData == DIPROPAXISMODE_REL);
+    memset(&r, 0, sizeof r); r.diph.dwSize = sizeof r; r.diph.dwHeaderSize = sizeof r.diph; r.diph.dwHow = DIPH_BYOFFSET; r.diph.dwObj = DIMOFS_X; P_HR("range get", IDirectInputDevice8_GetProperty(d, DIPROP_RANGE, &r.diph)); P_NUM("range min", r.lMin); P_NUM("range max", r.lMax); p = prop(0); p.diph.dwHow = DIPH_BYOFFSET; p.diph.dwObj = DIMOFS_Z; P_HR("granularity", IDirectInputDevice8_GetProperty(d, DIPROP_GRANULARITY, &p.diph)); P_NUM("wheel granularity", p.dwData);
+    P_HR("Acquire", IDirectInputDevice8_Acquire(d)); IDirectInputDevice8_GetDeviceState(d, sizeof m, &m); SetForegroundWindow(h); run(50); if (GetForegroundWindow() != h) P_SKIP("mouse input"); else {
+        SetCursorPos(150, 140); run(50); IDirectInputDevice8_GetDeviceState(d, sizeof m, &m); memset(&i, 0, sizeof i); i.type = INPUT_MOUSE; i.mi.dx = 9; i.mi.dy = -4; i.mi.dwFlags = MOUSEEVENTF_MOVE; SendInput(1, &i, sizeof i); run(80); P_HR("GetDeviceState", IDirectInputDevice8_GetDeviceState(d, sizeof m, &m)); P_NUM("lX", m.lX); P_NUM("lY", m.lY); IDirectInputDevice8_GetDeviceState(d, sizeof m, &m); P_NUM("lX reset", m.lX);
+        i.mi.dx = i.mi.dy = 0; i.mi.dwFlags = MOUSEEVENTF_LEFTDOWN; SendInput(1, &i, sizeof i); run(60); IDirectInputDevice8_GetDeviceState(d, sizeof m, &m); P_NUM("left", m.rgbButtons[0]); P_NUM("right", m.rgbButtons[1]); i.mi.dwFlags = MOUSEEVENTF_LEFTUP; SendInput(1, &i, sizeof i); i.mi.dwFlags = MOUSEEVENTF_WHEEL; i.mi.mouseData = (DWORD)-240; SendInput(1, &i, sizeof i); run(60); IDirectInputDevice8_GetDeviceState(d, sizeof m, &m); P_NUM("wheel", m.lZ); P_NUM("left up", m.rgbButtons[0]); }
+    IDirectInputDevice8_Unacquire(d); IDirectInputDevice8_Release(d); IDirectInput8_Release(di); DestroyWindow(h);
+}
+static void t_rawlist(void) {
+    RAWINPUTDEVICELIST l[64]; UINT n = 0, i, kb = 0, ms = 0; char name[512]; RID_DEVICE_INFO inf; P_VAL("count", GetRawInputDeviceList(NULL, &n, sizeof *l)); P_NUM("count>0", n > 0); P_VAL("bad size", (int)GetRawInputDeviceList(NULL, &n, 3)); n = 0; P_VAL("too small", (int)GetRawInputDeviceList(l, &n, sizeof *l)); n = 64; n = GetRawInputDeviceList(l, &n, sizeof *l); if (n == (UINT)-1 || !n) { P_SKIP("rawlist"); return; }
+    for (i = 0; i < n; i++) { if (l[i].dwType == RIM_TYPEKEYBOARD) kb++; if (l[i].dwType == RIM_TYPEMOUSE) ms++; } P_NUM("keyboards>0", kb > 0); P_NUM("mice>0", ms > 0);
+    for (i = 0; i < n; i++) if (l[i].dwType == RIM_TYPEKEYBOARD) { UINT k = 0; P_VAL("name length query", (int)GetRawInputDeviceInfoA(l[i].hDevice, RIDI_DEVICENAME, NULL, &k)); P_NUM("name length>0", k > 0); k = 512; memset(name, 0, sizeof name); P_NUM("name read", (int)GetRawInputDeviceInfoA(l[i].hDevice, RIDI_DEVICENAME, name, &k) > 0); P_NUM("name prefix", !strncmp(name, "\\\\?\\", 4)); k = sizeof inf; memset(&inf, 0, sizeof inf); inf.cbSize = sizeof inf; P_NUM("info", (int)GetRawInputDeviceInfoA(l[i].hDevice, RIDI_DEVICEINFO, &inf, &k)); P_NUM("info cbSize", inf.cbSize); P_NUM("info type", inf.dwType); P_NUM("keys total>0", inf.keyboard.dwNumberOfKeysTotal > 0); k = 3; P_VAL("info small", (int)GetRawInputDeviceInfoA(l[i].hDevice, RIDI_DEVICEINFO, &inf, &k)); break; }
+    n = 0; P_VAL("bad device", (int)GetRawInputDeviceInfoA((HANDLE)(LONG_PTR)0x7ffffff1, RIDI_DEVICENAME, NULL, &n));
+}
+PROBE_MAIN({ "xinput14", t_xinput14 }, { "xinput910", t_xinput910 }, { "joy", t_joy }, { "dinput", t_dinput }, { "keyboard", t_keyboard }, { "mouse", t_mouse }, { "rawlist", t_rawlist })

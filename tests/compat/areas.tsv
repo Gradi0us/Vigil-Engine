@@ -1,0 +1,15 @@
+# khu	trọng số	nội dung
+d3d11	13	Direct3D 10/11, DXGI, trình dịch shader
+d3d12	11	Direct3D 12
+d3d9	8	Direct3D 8/9, DirectDraw, D3DX 9
+glvk	5	OpenGL, Vulkan
+loader	9	Nạp EXE/DLL, tài nguyên, TLS, manifest, API set
+cpu	10	Lệnh CPU, thư viện C, ngoại lệ C/C++
+sync	12	Luồng, đồng bộ, bộ nhớ
+files	8	Tệp, đường dẫn, registry
+system	5	Tiến trình, ống, thông tin máy, thời gian
+input	8	Cửa sổ, thông điệp, chuột phím, tay cầm
+media	6	Âm thanh, phim
+net	2	Mạng
+com	1	COM, vỏ Windows
+dotnet	2	Chương trình .NET

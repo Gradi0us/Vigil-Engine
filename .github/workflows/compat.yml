@@ -1,0 +1,89 @@
+# Đo tương thích: dịch bộ dò bằng MSVC, chạy trên Windows 11 thật (đáp án), rồi chạy trên Vigil Engine (main và nhánh đang đẩy)
+# trên chip ARM64 thật, so từng dòng. Xem tests/compat/README.md.
+name: compat
+on:
+  push:
+    branches: [dev]
+    paths: ['engine/**', 'core/**', 'tests/compat/**', '.github/workflows/compat.yml']
+  workflow_dispatch:
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  probes:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dịch bộ dò x64
+        run: ./tests/compat/build.ps1 -Arch x64 -Out out/probes
+        shell: pwsh
+      - name: Dịch bộ dò x86
+        run: pwsh -NoProfile -File ./tests/compat/build.ps1 -Arch x86 -Out out/probes
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with: { name: probes, path: out/probes, retention-days: 14 }
+
+  windows11:
+    needs: probes
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: probes, path: out/probes }
+      - name: Ghi phiên bản Windows
+        run: cmd /c ver
+        shell: pwsh
+      - name: Chạy lượt A
+        run: ./tests/compat/run.ps1 -Probes out/probes -Out out/win11/a
+        shell: pwsh
+      - name: Chạy lượt B
+        run: ./tests/compat/run.ps1 -Probes out/probes -Out out/win11/b
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with: { name: win11, path: out/win11, retention-days: 14 }
+
+  vigil:
+    needs: windows11
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: main, path: main-tree }
+      - uses: actions/download-artifact@v4
+        with: { name: probes, path: out/probes }
+      - uses: actions/download-artifact@v4
+        with: { name: win11, path: out/win11 }
+      - name: Trình vẽ Vulkan bằng CPU (lavapipe)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers libvulkan1 > /dev/null
+      - name: Dịch engine (nhánh này và main)
+        run: |
+          for t in . main-tree; do
+            make -C $t/engine -j4 OUT=$PWD/out/build-$([ $t = . ] && echo head || echo main) CC="gcc -idirafter $PWD/$t/android/khronos" all > $RUNNER_TEMP/build.log 2>&1 || { tail -40 $RUNNER_TEMP/build.log; exit 1; }
+          done
+          rustc -O --edition 2021 tests/compat/score.rs -o out/score
+      - name: Chạy bộ dò trên main
+        run: bash tests/compat/run.sh out/build-main/vigil-run out/probes out/win11 out/vigil-main 60
+      - name: Chạy bộ dò trên nhánh này
+        run: bash tests/compat/run.sh out/build-head/vigil-run out/probes out/win11 out/vigil-head 60
+      - name: Chấm điểm
+        run: |
+          for b in main head; do
+            echo "=================== $b"
+            out/score tests/compat/areas.tsv out/win11/a out/win11/b out/vigil-$b out/report-$b.md out/diff-$b.txt
+            cat out/report-$b.md >> $GITHUB_STEP_SUMMARY
+          done
+          sed -n '/| Bộ dò/,$p' out/report-head.md
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vigil
+          path: |
+            out/report-*.md
+            out/diff-*.txt
+            out/vigil-head
+            out/vigil-main
+          retention-days: 14

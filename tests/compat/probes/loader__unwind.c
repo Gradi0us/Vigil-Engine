@@ -1,0 +1,40 @@
+// Đi lùi ngăn xếp ở mức ntdll: RtlCaptureStackBackTrace, bảng hàm x64, mã sinh lúc chạy (JIT)
+#include "probe.h"
+#include "loader__pe.h"
+#include <intrin.h>
+static void *frames[64]; static ULONG hash;
+static __declspec(noinline) USHORT inner(ULONG skip, ULONG n) { USHORT r = RtlCaptureStackBackTrace(skip, n, frames, &hash); _ReadWriteBarrier(); return r; }
+static __declspec(noinline) USHORT outer(ULONG skip, ULONG n) { volatile USHORT r = inner(skip, n); return r; }
+static HMODULE of(void *p) { HMODULE m = NULL; GetModuleHandleExA(6, (LPCSTR)p, &m); return m; }
+static void backtrace(void) {
+    USHORT n = outer(0, 62); P_NUM("first_in_exe", n && of(frames[0]) == GetModuleHandleA(NULL)); P_NUM("hash_nonzero", hash != 0);
+#ifdef _WIN64
+    int e = 0; for (int i = 0; i < n; i++) if (of(frames[i]) == GetModuleHandleA(NULL)) e++; P_NUM("at_least_6", n >= 6); P_NUM("exe_at_least_5", e >= 5); P_STR("last", n ? l_modname(of(frames[n - 1])) : ""); P_STR("last_but_one", n > 1 ? l_modname(of(frames[n - 2])) : ""); void *second = frames[1]; USHORT m = outer(1, 62); P_NUM("skip1_shorter", n - m); P_NUM("skip1_second", frames[0] == second); P_NUM("limit2", outer(0, 2)); P_NUM("skip_all", outer(60, 2)); P_NUM("zero", outer(0, 0));
+    ULONG h1; outer(0, 62); h1 = hash; outer(0, 62); P_NUM("hash_differs_by_callsite", h1 != hash);
+#endif
+    void *base = NULL; void *r = RtlPcToFileHeader((void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtClose"), &base); P_NUM("pc_header", r == (void *)GetModuleHandleA("ntdll.dll")); P_NUM("pc_header_out", base == r); base = (void *)1; r = RtlPcToFileHeader(&base, &base); P_NUM("pc_header_stack", r != NULL); P_NUM("pc_header_stack_out", base != NULL); P_NUM("return_address", of(_ReturnAddress()) == GetModuleHandleA(NULL));
+}
+#ifdef _WIN64
+static __declspec(noinline) int framed(int x) { volatile char b[200]; b[0] = (char)x; b[199] = 1; return b[0] + b[199] + (int)GetTickCount() * 0; }
+static __declspec(noinline) int leaf(int x) { return x + 1; }
+static RUNTIME_FUNCTION *callback_entry; static int callback_hits; static RUNTIME_FUNCTION *CALLBACK dynamic_cb(DWORD64 pc, void *ctx) { (void)pc; (void)ctx; callback_hits++; return callback_entry; }
+static void lookup(void) {
+    DWORD64 base = 0; HMODULE e = GetModuleHandleA(NULL); RUNTIME_FUNCTION *f = RtlLookupFunctionEntry((DWORD64)&framed, &base, NULL); P_NUM("found", f != NULL); P_NUM("base", base == (DWORD64)e); if (f) { P_NUM("begin", base + f->BeginAddress == (DWORD64)&framed); P_NUM("contains", f->EndAddress > f->BeginAddress); BYTE *u = (BYTE *)base + f->UnwindData; P_NUM("unwind_version", u[0] & 7); P_NUM("prolog", u[1] > 0); } P_NUM("leaf_calls", leaf(1) + framed(1)); base = 1; f = RtlLookupFunctionEntry((DWORD64)&leaf, &base, NULL); P_NUM("leaf_none", f == NULL); f = RtlLookupFunctionEntry((DWORD64)&base, &base, NULL); P_NUM("stack_none", f == NULL); f = RtlLookupFunctionEntry((DWORD64)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlUnwindEx"), &base, NULL); P_NUM("ntdll_found", f != NULL); P_NUM("ntdll_base", base == (DWORD64)GetModuleHandleA("ntdll.dll")); f = RtlLookupFunctionEntry((DWORD64)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "CreateFileW"), &base, NULL); P_NUM("kernelbase_found", f != NULL); UNWIND_HISTORY_TABLE t = { 0 }; f = RtlLookupFunctionEntry((DWORD64)&framed, &base, &t); P_NUM("with_history", f != NULL);
+}
+static __declspec(noinline) void capture(CONTEXT *c, void **ret, void **sp) { *ret = _ReturnAddress(); *sp = _AddressOfReturnAddress(); RtlCaptureContext(c); }
+static void virtual_unwind(void) { // lùi một khung bằng tay phải ra đúng địa chỉ trả về
+    CONTEXT c; void *ret, *sp; capture(&c, &ret, &sp); DWORD64 base = 0, est = 0; void *hd = NULL; RUNTIME_FUNCTION *f = RtlLookupFunctionEntry(c.Rip, &base, NULL); P_NUM("entry", f != NULL); P_HR("flags", c.ContextFlags); if (!f) return; EXCEPTION_ROUTINE *h = RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, f, &c, &hd, &est, NULL); P_NUM("handler", h != NULL); P_NUM("rip", c.Rip == (DWORD64)ret); P_NUM("rsp", c.Rsp == (DWORD64)sp + 8); int n = 0, bad = 0; while (c.Rip && n < 60) { f = RtlLookupFunctionEntry(c.Rip, &base, NULL); if (f) RtlVirtualUnwind(0, base, c.Rip, f, &c, &hd, &est, NULL); else { if (!of((void *)c.Rip)) { bad++; break; } c.Rip = *(DWORD64 *)c.Rsp; c.Rsp += 8; } n++; } P_NUM("reaches_zero", c.Rip == 0 && !bad); P_NUM("frames_at_least_5", n >= 5);
+}
+static int jit_filter(EXCEPTION_POINTERS *e, DWORD64 lo) { return e->ExceptionRecord->ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO && (DWORD64)e->ExceptionRecord->ExceptionAddress - lo < 64 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH; }
+static void jit(void) { // Mono, LuaJIT, V8: đăng ký bảng cho mã tự sinh, rồi ngoại lệ phải đi xuyên qua nó
+    static const BYTE code[] = { 0x48, 0x83, 0xec, 0x28, 0x31, 0xc9, 0x31, 0xd2, 0xb8, 1, 0, 0, 0, 0xf7, 0xf1, 0x48, 0x83, 0xc4, 0x28, 0xc3 }, unwind[] = { 1, 4, 1, 0, 4, 0x42, 0, 0 }; BYTE *m = VirtualAlloc(NULL, 0x20000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); if (!m) { P_SKIP("all"); return; } memcpy(m, code, sizeof code); memcpy(m + 0x100, unwind, sizeof unwind); RUNTIME_FUNCTION *t = (RUNTIME_FUNCTION *)(m + 0x200); t[0].BeginAddress = 0; t[0].EndAddress = sizeof code; t[0].UnwindData = 0x100; DWORD64 base; FlushInstructionCache(GetCurrentProcess(), m, 0x20000);
+    P_NUM("before", RtlLookupFunctionEntry((DWORD64)m + 5, &base, NULL) != NULL); P_NUM("add", RtlAddFunctionTable(t, 1, (DWORD64)m)); base = 0; P_NUM("lookup", RtlLookupFunctionEntry((DWORD64)m + 5, &base, NULL) == t); P_NUM("lookup_base", base == (DWORD64)m); P_NUM("outside", RtlLookupFunctionEntry((DWORD64)m + 0x80, &base, NULL) != NULL); int caught = 0; __try { ((void (*)(void))m)(); } __except (jit_filter(GetExceptionInformation(), (DWORD64)m)) { caught = 1; } P_NUM("exception_through_jit", caught); P_NUM("delete", RtlDeleteFunctionTable(t)); P_NUM("after_delete", RtlLookupFunctionEntry((DWORD64)m + 5, &base, NULL) != NULL); P_NUM("delete_twice", RtlDeleteFunctionTable(t));
+    callback_entry = t; P_NUM("install_callback", RtlInstallFunctionTableCallback((DWORD64)m | 3, (DWORD64)m, 0x1000, dynamic_cb, NULL, NULL)); P_NUM("callback_lookup", RtlLookupFunctionEntry((DWORD64)m + 5, &base, NULL) == t); P_NUM("callback_hit", callback_hits); caught = 0; __try { ((void (*)(void))m)(); } __except (jit_filter(GetExceptionInformation(), (DWORD64)m)) { caught = 1; } P_NUM("exception_through_callback", caught); P_NUM("callback_delete", RtlDeleteFunctionTable((RUNTIME_FUNCTION *)((DWORD64)m | 3)));
+    typedef DWORD (NTAPI *Add)(void **, RUNTIME_FUNCTION *, DWORD, DWORD, ULONG_PTR, ULONG_PTR); typedef void (NTAPI *Grow)(void *, DWORD); typedef void (NTAPI *Del)(void *); HMODULE n = GetModuleHandleA("ntdll.dll"); Add add = (Add)GetProcAddress(n, "RtlAddGrowableFunctionTable"); Grow grow = (Grow)GetProcAddress(n, "RtlGrowFunctionTable"); Del del = (Del)GetProcAddress(n, "RtlDeleteGrowableFunctionTable"); P_NUM("growable_exists", add && grow && del); if (add && grow && del) { void *g = NULL; t[1].BeginAddress = 0x40; t[1].EndAddress = 0x60; t[1].UnwindData = 0x100; P_HR("growable_add", add(&g, t, 1, 2, (ULONG_PTR)m, (ULONG_PTR)m + 0x1000)); P_NUM("growable_first", RtlLookupFunctionEntry((DWORD64)m + 5, &base, NULL) == t); P_NUM("growable_second_before", RtlLookupFunctionEntry((DWORD64)m + 0x45, &base, NULL) != NULL); grow(g, 2); P_NUM("growable_second", RtlLookupFunctionEntry((DWORD64)m + 0x45, &base, NULL) == t + 1); del(g); P_NUM("growable_deleted", RtlLookupFunctionEntry((DWORD64)m + 5, &base, NULL) == NULL); } VirtualFree(m, 0, MEM_RELEASE);
+}
+#else
+static void lookup(void) { P_NUM("exists", GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlLookupFunctionEntry") != NULL); }
+static void virtual_unwind(void) { P_NUM("exists", GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlVirtualUnwind") != NULL); }
+static void jit(void) { P_NUM("exists", GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlAddFunctionTable") != NULL); }
+#endif
+PROBE_MAIN({ "backtrace", backtrace }, { "lookup", lookup }, { "virtual_unwind", virtual_unwind }, { "jit", jit })

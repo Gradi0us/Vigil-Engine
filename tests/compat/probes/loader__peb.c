@@ -1,0 +1,57 @@
+// PEB, TEB và danh sách module của bộ nạp, đọc thẳng như thư viện bảo vệ và bộ móc hàm vẫn đọc
+#include "probe.h"
+#include "loader__pe.h"
+#include <intrin.h>
+#ifdef _WIN64
+#define PICK(a, b) (a)
+static BYTE *teb(void) { return (BYTE *)__readgsqword(0x30); }
+#else
+#define PICK(a, b) (b)
+static BYTE *teb(void) { return (BYTE *)(ULONG_PTR)__readfsdword(0x18); }
+#endif
+#define AT(p, a, b) ((BYTE *)(p) + PICK(a, b))
+#define PTR(p, a, b) (*(BYTE **)AT(p, a, b))
+#define U4(p, a, b) (*(DWORD *)AT(p, a, b))
+#define U2(p, a, b) (*(WORD *)AT(p, a, b))
+static BYTE *peb(void) { return PTR(teb(), 0x60, 0x30); }
+typedef struct { USHORT len, cap; wchar_t *s; } US;
+static void us(const char *name, const US *u) { char t[128]; int n = u->s ? u->len / 2 : 0; if (n > 127) n = 127; for (int i = 0; i < n; i++) t[i] = (char)towlower(u->s[i]); t[n] = 0; P_STR(name, t); }
+
+static void peb_fields(void) {
+    BYTE *p = peb(), *q = PTR(p, 0x20, 0x10); P_NUM("being_debugged", p[2]); P_NUM("isdebuggerpresent", IsDebuggerPresent()); P_NUM("image_base", PTR(p, 0x10, 0x08) == (BYTE *)GetModuleHandleA(NULL)); P_NUM("heap", PTR(p, 0x30, 0x18) == (BYTE *)GetProcessHeap()); P_NUM("ldr", PTR(p, 0x18, 0x0c) != NULL); SYSTEM_INFO si; GetSystemInfo(&si); P_NUM("cpus", U4(p, 0xb8, 0x64) == si.dwNumberOfProcessors); P_NUM("global_flag", U4(p, 0xbc, 0x68)); P_NUM("heaps_at_least_1", U4(p, 0xe8, 0x88) >= 1); P_NUM("os_major", U4(p, 0x118, 0xa4)); P_NUM("os_minor", U4(p, 0x11c, 0xa8)); P_NUM("build_win11", U2(p, 0x120, 0xac) >= 22000); P_NUM("platform", U4(p, 0x124, 0xb0)); P_NUM("subsystem", U4(p, 0x128, 0xb4)); P_NUM("subsystem_major", U4(p, 0x12c, 0xb8));
+    P_NUM("fast_lock", PTR(p, 0x38, 0x1c) != NULL); P_NUM("loader_lock", PTR(p, 0x110, 0xa0) != NULL); P_NUM("api_set_map", PTR(p, 0x68, 0x38) != NULL); P_NUM("api_set_version", PTR(p, 0x68, 0x38) ? *(int *)PTR(p, 0x68, 0x38) : -1); P_NUM("callback_table", PTR(p, 0x58, 0x2c) != NULL); P_NUM("tls_bitmap", PTR(p, 0x78, 0x40) != NULL); DWORD sid = 0; ProcessIdToSessionId(GetCurrentProcessId(), &sid); P_NUM("session", U4(p, 0x2c0, 0x1d4) == sid);
+    P_NUM("params", q != NULL); if (!q) return; P_NUM("params_normalized", U4(q, 8, 8) & 1); US *cmd = (US *)AT(q, 0x70, 0x40), *img = (US *)AT(q, 0x60, 0x38), *cwd = (US *)AT(q, 0x38, 0x24); P_NUM("cmdline_same", cmd->s && !wcsncmp(cmd->s, GetCommandLineW(), cmd->len / 2)); P_NUM("cmdline_pointer_same", cmd->s == GetCommandLineW()); P_NUM("image_path_exe", img->s && img->len > 8 && !_wcsnicmp(img->s + img->len / 2 - 4, L".exe", 4)); P_NUM("cwd_slash", cwd->s && cwd->len && cwd->s[cwd->len / 2 - 1] == '\\'); P_NUM("env", PTR(q, 0x80, 0x48) != NULL); P_NUM("stdout_same", PTR(q, 0x28, 0x1c) == (BYTE *)GetStdHandle(STD_OUTPUT_HANDLE));
+    char t[MAX_PATH]; GetTempPathA(sizeof t, t); char old[MAX_PATH]; GetCurrentDirectoryA(sizeof old, old); SetCurrentDirectoryA(t); wchar_t w[MAX_PATH]; GetCurrentDirectoryW(MAX_PATH, w); P_NUM("cwd_follows", cwd->s && !_wcsnicmp(cwd->s, w, wcslen(w))); SetCurrentDirectoryA(old);
+}
+static DWORD WINAPI teb_thread(void *o) { DWORD *r = o; BYTE *t = teb(); r[0] = (DWORD)(ULONG_PTR)PTR(t, 0x48, 0x24) == GetCurrentThreadId(); r[1] = PTR(t, 0x60, 0x30) == peb(); r[2] = (BYTE *)&r < PTR(t, 8, 4) && (BYTE *)&r >= PTR(t, 0x10, 8); r[3] = PTR(t, 0x1478, 0xe0c) != NULL && PTR(t, 0x1478, 0xe0c) < PTR(t, 0x10, 8); r[4] = (DWORD)(PTR(t, 8, 4) - PTR(t, 0x1478, 0xe0c)); return 0; }
+static void teb_fields(void) {
+    BYTE *t = teb(); int local; P_NUM("self", PTR(t, 0x30, 0x18) == t); P_NUM("current", (BYTE *)NtCurrentTeb() == t); P_NUM("pid", (DWORD)(ULONG_PTR)PTR(t, 0x40, 0x20) == GetCurrentProcessId()); P_NUM("tid", (DWORD)(ULONG_PTR)PTR(t, 0x48, 0x24) == GetCurrentThreadId()); SetLastError(4321); P_NUM("last_error", U4(t, 0x68, 0x34)); U4(t, 0x68, 0x34) = 8765; P_NUM("last_error_write", GetLastError()); P_NUM("stack_base", (BYTE *)&local < PTR(t, 8, 4)); P_NUM("stack_limit", (BYTE *)&local >= PTR(t, 0x10, 8)); P_NUM("tls_pointer", PTR(t, 0x58, 0x2c) != NULL);
+    DWORD i = TlsAlloc(); if (i < 64) { TlsSetValue(i, (void *)0x1234); P_NUM("tls_slot_direct", (ULONG_PTR)((void **)AT(t, 0x1480, 0xe10))[i]); } TlsFree(i); ULONG_PTR lo, hi; GetCurrentThreadStackLimits(&lo, &hi); P_NUM("limits_high", (BYTE *)hi == PTR(t, 8, 4)); P_NUM("limits_low", (BYTE *)lo == PTR(t, 0x1478, 0xe0c));
+    DWORD r[5] = { 0 }; HANDLE h = CreateThread(NULL, 0x40000, teb_thread, r, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL); WaitForSingleObject(h, 5000); CloseHandle(h); P_NUM("thread_tid", r[0]); P_NUM("thread_peb", r[1]); P_NUM("thread_stack", r[2]); P_NUM("thread_dealloc", r[3]); P_NUM("thread_reserve", r[4]);
+}
+static int walk(int list, const char *name, int show) { // list 0 nạp, 1 bộ nhớ, 2 khởi tạo
+    BYTE *ldr = PTR(peb(), 0x18, 0x0c), *head = AT(ldr, 0x10, 0x0c) + list * 2 * sizeof(void *); int n = 0; for (BYTE *l = *(BYTE **)head; l && l != head && n < 600; l = *(BYTE **)l, n++) { BYTE *e = l - list * 2 * sizeof(void *); if (n < show) { char t[48]; _snprintf(t, sizeof t, "%s_%d", name, n); if (list != 2 && n == 0) P_NUM(t, PTR(e, 0x30, 0x18) == (BYTE *)GetModuleHandleA(NULL)); else us(t, (US *)AT(e, 0x58, 0x2c)); } if (*(BYTE **)(*(BYTE **)l + sizeof(void *)) != l) { P_NUM("broken_list", list); break; } } return n;
+}
+static BYTE *entry_of(HMODULE m) { BYTE *head = AT(PTR(peb(), 0x18, 0x0c), 0x10, 0x0c); int n = 0; for (BYTE *l = *(BYTE **)head; l != head && n++ < 600; l = *(BYTE **)l) if (PTR(l, 0x30, 0x18) == (BYTE *)m) return l; return NULL; }
+static void lists(void) {
+    P_NUM("ldr_initialized", PTR(peb(), 0x18, 0x0c)[4]); int a = walk(0, "load", 4), b = walk(1, "memory", 4), c = walk(2, "init", 3); P_NUM("load_eq_memory", a == b); P_NUM("init_is_one_less", c == a - 1); HMODULE v = LoadLibraryA("xinput9_1_0.dll"); int a2 = walk(0, "x", 0); P_NUM("grows", a2 > a); P_NUM("entry_found", v && entry_of(v) != NULL); if (v) FreeLibrary(v); P_NUM("entry_removed", entry_of(v) == NULL);
+}
+static void entry_fields(void) {
+    HMODULE k = GetModuleHandleA("kernel32.dll"), x = GetModuleHandleA(NULL); BYTE *e = entry_of(k), *m = entry_of(x); if (!e || !m) { P_SKIP("entries"); return; } IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)((BYTE *)k + ((IMAGE_DOS_HEADER *)k)->e_lfanew), *nx = (IMAGE_NT_HEADERS *)((BYTE *)x + ((IMAGE_DOS_HEADER *)x)->e_lfanew);
+    P_NUM("k32_entry", PTR(e, 0x38, 0x1c) == (BYTE *)k + nt->OptionalHeader.AddressOfEntryPoint); P_NUM("k32_size", U4(e, 0x40, 0x20) == nt->OptionalHeader.SizeOfImage); P_NUM("k32_stamp", U4(e, 0x80, 0x44) == nt->FileHeader.TimeDateStamp); US *full = (US *)AT(e, 0x48, 0x24), *base = (US *)AT(e, 0x58, 0x2c); us("k32_base_name", base); P_NUM("k32_full_is_path", full->s && full->s[1] == ':'); P_NUM("k32_base_inside_full", base->s == full->s + (full->len - base->len) / 2); P_NUM("k32_name_nul", base->s[base->len / 2] == 0); P_NUM("k32_loadcount", U2(e, 0x6c, 0x38)); P_NUM("k32_is_dll_flag", (U4(e, 0x68, 0x34) & 4) != 0); P_NUM("k32_attach_called", (U4(e, 0x68, 0x34) & 0x80000) != 0); P_NUM("k32_entry_processed", (U4(e, 0x68, 0x34) & 0x4000) != 0); P_NUM("k32_ddag", PTR(e, 0x98, 0x50) != NULL); BYTE *hash = AT(e, 0x70, 0x3c); P_NUM("k32_hash_links", PTR(hash, 0, 0) != NULL && *(BYTE **)(PTR(hash, 0, 0) + sizeof(void *)) == hash); P_NUM("k32_hash_not_alone", PTR(hash, 0, 0) != hash);
+    P_NUM("exe_size", U4(m, 0x40, 0x20) == nx->OptionalHeader.SizeOfImage); P_NUM("exe_entry", PTR(m, 0x38, 0x1c) == (BYTE *)x + nx->OptionalHeader.AddressOfEntryPoint); P_NUM("exe_loadcount", U2(m, 0x6c, 0x38)); P_NUM("exe_is_dll_flag", (U4(m, 0x68, 0x34) & 4) != 0); HMODULE v = LoadLibraryA("xinput9_1_0.dll"); BYTE *d = v ? entry_of(v) : NULL; if (d) P_NUM("dynamic_loadcount", U2(d, 0x6c, 0x38)); if (v) FreeLibrary(v);
+}
+typedef LONG (NTAPI *RegNotify)(ULONG, void *, void *, void **); typedef LONG (NTAPI *UnregNotify)(void *);
+static char events[512]; static void CALLBACK dll_event(ULONG reason, const void *data, void *ctx) { const US *base = *(const US *const *)((const BYTE *)data + (sizeof(void *) == 8 ? 16 : 8)); char w[64]; (void)ctx; _snprintf(w, sizeof w, "%lu:%.*S ", (unsigned long)reason, base->len / 2, base->s); w[63] = 0; if (strlen(events) + 64 < sizeof events) strcat(events, w); }
+static void notification(void) { // lớp phủ và bộ móc hàm dùng để biết lúc d3d11.dll được nạp
+    HMODULE n = GetModuleHandleA("ntdll.dll"); RegNotify reg = (RegNotify)GetProcAddress(n, "LdrRegisterDllNotification"); UnregNotify un = (UnregNotify)GetProcAddress(n, "LdrUnregisterDllNotification"); void *cookie = NULL; P_NUM("exists", reg && un); if (!reg || !un) return; char dir[1024], p[1024]; l_tmp(dir, sizeof dir, "peb"); l_join(p, sizeof p, dir, "loader__vpnote.dll"); if (!pb_id_dll(p, 1)) { P_SKIP("events"); return; }
+    P_HR("register", reg(0, dll_event, NULL, &cookie)); HMODULE m = LoadLibraryA(p); L_OK("load", m); P_STR("load_event", events); events[0] = 0; HMODULE m2 = LoadLibraryA(p); P_STR("second_load_event", events); events[0] = 0; if (m2) FreeLibrary(m2); if (m) FreeLibrary(m); P_STR("free_event", events); events[0] = 0; P_HR("unregister", un(cookie)); m = LoadLibraryA(p); if (m) FreeLibrary(m); P_STR("after_unregister", events); P_HR("unregister_twice", un(cookie)); P_HR("register_bad_flags", reg(5, dll_event, NULL, &cookie)); DeleteFileA(p); RemoveDirectoryA(dir);
+}
+typedef struct { USHORT len, cap; const void *s; } NStr; typedef LONG (NTAPI *LdrGet)(HMODULE, const NStr *, ULONG, void **); typedef LONG (NTAPI *LdrLoad)(const wchar_t *, ULONG *, const NStr *, HMODULE *); typedef LONG (NTAPI *LdrHandle)(const wchar_t *, ULONG *, const NStr *, HMODULE *); typedef LONG (NTAPI *LdrFree)(HMODULE); typedef LONG (NTAPI *LdrFind)(void *, void **);
+static void ldr_calls(void) {
+    HMODULE n = GetModuleHandleA("ntdll.dll"), m = NULL; LdrGet get = (LdrGet)GetProcAddress(n, "LdrGetProcedureAddress"); LdrLoad load = (LdrLoad)GetProcAddress(n, "LdrLoadDll"); LdrHandle handle = (LdrHandle)GetProcAddress(n, "LdrGetDllHandle"); LdrFree unload = (LdrFree)GetProcAddress(n, "LdrUnloadDll"); LdrFind find = (LdrFind)GetProcAddress(n, "LdrFindEntryForAddress"); void *f = NULL; if (!get || !load || !handle || !unload) { P_SKIP("all"); return; }
+#define NA(t) &(NStr){ (USHORT)strlen(t), (USHORT)(strlen(t) + 1), t }
+#define NW(t) &(NStr){ (USHORT)(wcslen(t) * 2), (USHORT)(wcslen(t) * 2 + 2), t }
+    P_HR("get", get(n, NA("NtClose"), 0, &f)); P_NUM("get_same", f == (void *)GetProcAddress(n, "NtClose")); P_HR("get_missing", get(n, NA("VpNope"), 0, &f)); P_HR("get_bad_ordinal", get(n, NULL, 65000, &f)); P_HR("get_bad_module", get((HMODULE)(ULONG_PTR)0x12340000, NA("NtClose"), 0, &f)); P_HR("load", load(NULL, NULL, NW(L"version.dll"), &m)); P_NUM("load_same", m == GetModuleHandleA("version.dll")); P_HR("unload", unload(m)); P_HR("load_missing", load(NULL, NULL, NW(L"vp_no_such.dll"), &m)); P_HR("handle", handle(NULL, NULL, NW(L"kernel32.dll"), &m)); P_NUM("handle_same", m == GetModuleHandleA("kernel32.dll")); P_HR("handle_no_ext", handle(NULL, NULL, NW(L"kernel32"), &m)); P_HR("handle_missing", handle(NULL, NULL, NW(L"vp_no_such.dll"), &m)); P_HR("unload_bogus", unload((HMODULE)(ULONG_PTR)0x12340000)); if (find) { P_HR("find", find((void *)GetProcAddress(n, "NtClose"), &f)); P_NUM("find_base", f && PTR(f, 0x30, 0x18) == (BYTE *)n); P_HR("find_missing", find(&m, &f)); }
+}
+PROBE_MAIN({ "peb_fields", peb_fields }, { "teb_fields", teb_fields }, { "lists", lists }, { "entry_fields", entry_fields }, { "notification", notification }, { "ldr_calls", ldr_calls })
