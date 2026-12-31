@@ -11,14 +11,15 @@ static size_t cch_root(const char *s) { // số ký tự của phần gốc: "C:
 static void cch_canon(const char *in, char *o, size_t cap) {
     char b[PMAX * 2]; size_t n = 0; if (!strncasecmp(in, "\\\\?\\UNC\\", 8)) snprintf(b, sizeof b, "\\\\%s", in + 8); else snprintf(b, sizeof b, "%s", !strncmp(in, "\\\\?\\", 4) && in[4] && in[5] == ':' ? in + 4 : in);
     size_t r = cch_root(b), at = r; if (r >= cap) r = cap - 1; memcpy(o, b, r); n = r;
+    size_t low = r; if (r > 2 && b[0] == '\\' && b[1] == '\\') { low = 2 + strcspn(b + 2, "\\"); low += b[low] != 0; if (low > r) low = r; } // ".." lùi qua được thư mục chia sẻ, không lùi qua tên máy
     while (b[at]) {
         size_t k = strcspn(b + at, "\\"); bool more = b[at + k] == '\\';
-        if (k == 1 && b[at] == '.') {} else if (k == 2 && b[at] == '.' && b[at + 1] == '.') { if (n > r) { n--; while (n > r && o[n - 1] != '\\') n--; } } else if (n + k + 2 < cap) { memcpy(o + n, b + at, k); n += k; if (more) o[n++] = '\\'; }
+        if (k == 1 && b[at] == '.') {} else if (k == 2 && b[at] == '.' && b[at + 1] == '.') { if (n > low) { n--; while (n > low && o[n - 1] != '\\') n--; if (!n) o[n++] = '\\'; } } else if (n + k + 2 < cap) { memcpy(o + n, b + at, k); n += k; if (more) o[n++] = '\\'; }
         at += k + more;
     }
     if (n > r && o[n - 1] == '\\' && (at == 0 || b[at - 1] != '\\')) n--; // "a\.." không để lại dấu \ thừa
     if (!n) o[n++] = '\\';
-    o[n] = 0; if (n == 2 && o[1] == ':') strcpy(o + 2, "\\"); size_t e = strlen(o); while (e > r && e > 3 && o[e - 1] == '.') o[--e] = 0; // Windows bỏ dấu chấm cuối
+    o[n] = 0; if (n == 2 && o[1] == ':') strcpy(o + 2, "\\"); size_t e = strlen(o); while (e > r && e > 1 && o[e - 1] == '.') o[--e] = 0; // Windows bỏ dấu chấm cuối
 }
 static u64 cch_out(Cpu *c, int i, u64 cap, const char *s) { u32 n = (u32)a2w(s, -1, NULL, 0); if (!cap || cap > 0x8000) return 0x80070057u; if (n + 1 > cap) { *P(u16, i) = 0; return 0x8007007Au; } u16 *t = a2w_dup(s); memcpy(P(void, i), t, 2 * (size_t)n + 2); free(t); return 0; } // t riêng vì vào và ra được trùng nhau
 static void cch_join(const char *a, const char *b, char *o, size_t cap) {
@@ -29,16 +30,17 @@ F(PathCchCanonicalizeEx) { bool w = true; STR(s, 2); char o[PMAX * 2]; cch_canon
 #define f_PathCchCanonicalize f_PathCchCanonicalizeEx
 F(PathCchCombineEx) { bool w = true; STR(a, 2); STR(b, 3); char o[PMAX * 2]; if (!a && !b) return 0x80070057u; cch_join(a, b, o, sizeof o); return cch_out(c, 0, arg(c, 1), o); }
 #define f_PathCchCombine f_PathCchCombineEx
-F(PathCchAppendEx) { bool w = true; STR(a, 0); STR(b, 2); char o[PMAX * 2]; if (!a) return 0x80070057u; cch_join(a, b, o, sizeof o); return cch_out(c, 0, arg(c, 1), o); }
+F(PathCchAppendEx) { bool w = true; STR(a, 0); STR(b, 2); char o[PMAX * 2]; if (!a) return 0x80070057u; if (b && b[0] == '\\' && b[1] != '\\') b++; cch_join(a, b, o, sizeof o); return cch_out(c, 0, arg(c, 1), o); }
 #define f_PathCchAppend f_PathCchAppendEx
 F(PathAllocCombine) { bool w = true; STR(a, 0); STR(b, 1); char o[PMAX * 2]; if (!P(u64, 3) || (!a && !b)) return 0x80070057u; cch_join(a, b, o, sizeof o); *P(u64, 3) = task_str(o, true); return 0; }
 F(PathAllocCanonicalize) { bool w = true; STR(a, 0); char o[PMAX * 2]; if (!P(u64, 2) || !a) return 0x80070057u; cch_canon(a, o, sizeof o); *P(u64, 2) = task_str(o, true); return 0; }
 static u16 *cch_skip(u16 *s) { char *t = w2a_dup(s, -1); size_t r = cch_root(t); free(t); for (size_t i = 0; i < r; i++) if (!s[i]) return s + i; return r ? s + r : NULL; } // phần gốc chỉ có ASCII, trừ tên máy: đếm lệch là chấp nhận được với tên ASCII
+static u16 *cch_bare(u16 *s, u16 *r) { return r && r - s > 3 && r[-1] == '\\' && s[0] == '\\' && s[1] == '\\' && !(s[2] == '?' && r[-2] == ':') ? r - 1 : r; } // gốc UNC không kèm dấu \ cuối
 F(PathCchSkipRoot) { u16 *e = arg(c, 0) ? cch_skip(P(u16, 0)) : NULL; if (!e || !P(u64, 1)) return 0x80070057u; *P(u64, 1) = (u64)e; return 0; }
-F(PathCchRemoveFileSpec) { u16 *s = P(u16, 0), *r, *e; if (!s || !arg(c, 1)) return 0x80070057u; r = cch_skip(s); if (!r) r = s; e = s + wlen(s); if (e == r) return 1; u16 *q = e; while (q > r && q[-1] != '\\') q--; while (q > r && q[-1] == '\\') q--; *q = 0; return 0; }
-F(PathCchIsRoot) { u16 *s = P(u16, 0), *r = s ? cch_skip(s) : NULL; return r && !*r; }
-F(PathCchStripToRoot) { u16 *s = P(u16, 0), *r = s ? cch_skip(s) : NULL; if (!s) return 0x80070057u; if (!r) { *s = 0; return 0x80070057u; } if (!*r) return 1; *r = 0; return 0; }
-F(PathCchAddBackslash) { u16 *s = P(u16, 0); size_t n = s ? wlen(s) : 0; if (!s || !arg(c, 1)) return 0x80070057u; if (n && s[n - 1] == '\\') return 1; if (n + 2 > arg(c, 1)) return 0x8007007Au; s[n] = '\\'; s[n + 1] = 0; return 0; }
+F(PathCchRemoveFileSpec) { u16 *s = P(u16, 0), *r, *e; if (!s || !arg(c, 1)) return 0x80070057u; r = cch_skip(s); if (!r) r = s; e = s + wlen(s); if (e == r) return 1; r = cch_bare(s, r); u16 *q = e; while (q > r && q[-1] != '\\') q--; while (q > r && q[-1] == '\\') q--; *q = 0; return 0; }
+F(PathCchIsRoot) { u16 *s = P(u16, 0), *r = s ? cch_skip(s) : NULL; return r && !*r && !(r - s == 2 && s[1] == ':'); }
+F(PathCchStripToRoot) { u16 *s = P(u16, 0), *r = s ? cch_skip(s) : NULL; if (!s) return 0x80070057u; if (!r) { *s = 0; return 0x80070057u; } if (!*r) return 1; *cch_bare(s, r) = 0; return 0; }
+F(PathCchAddBackslash) { u16 *s = P(u16, 0); size_t n = s ? wlen(s) : 0; if (!s || !arg(c, 1)) return 0x80070057u; if (!n || s[n - 1] == '\\') return 1; if (n + 2 > arg(c, 1)) return 0x8007007Au; s[n] = '\\'; s[n + 1] = 0; return 0; }
 F(PathCchAddBackslashEx) { u64 r = f_PathCchAddBackslash(c); u16 *s = P(u16, 0); size_t n = s ? wlen(s) : 0; if (P(u64, 2)) *P(u64, 2) = (u64)(s + n); if (P(u64, 3)) *P(u64, 3) = arg(c, 1) - n; return r; }
 F(PathCchRemoveBackslash) { u16 *s = P(u16, 0), *r; size_t n = s ? wlen(s) : 0; if (!s) return 0x80070057u; r = cch_skip(s); if (!n || s[n - 1] != '\\' || s + n == r) return 1; s[n - 1] = 0; return 0; }
 F(PathCchRemoveBackslashEx) { u64 r = f_PathCchRemoveBackslash(c); u16 *s = P(u16, 0); size_t n = s ? wlen(s) : 0; if (P(u64, 2)) *P(u64, 2) = (u64)(s + n); if (P(u64, 3)) *P(u64, 3) = arg(c, 1) - n; return r; }

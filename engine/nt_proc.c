@@ -139,6 +139,8 @@ void proc_begin(void) {
     bool x86 = local_machine() == 0x14c;
     env_set("PROCESSOR_ARCHITECTURE", x86 ? "x86" : "AMD64");
     env_set("PROCESSOR_ARCHITEW6432", x86 ? "AMD64" : NULL);
+    static const char *const dirs[2][3] = { { "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432" }, { "CommonProgramFiles", "CommonProgramFiles(x86)", "CommonProgramW6432" } };
+    for (int i = 0; i < 2; i++) { char *v = env_dup(dirs[i][x86 ? 1 : 2]); if (v) env_set(dirs[i][0], v); free(v); } // mẹ và con có thể khác số bit
     if (!my_rec && run_ready()) {
         char p[PATH_MAX]; snprintf(p, sizeof(p), "%s/p/%u", run_dir, (u32)getpid());
         unlink(p);

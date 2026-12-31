@@ -38,13 +38,13 @@ typedef struct { u64 vtbl; u32 at, iface; } Rev; // chiều ngược lại: đ�
 enum { REVS = 1 << 14, SLOTS = 256 };
 static Rev *revs; static u32 rev_n, rev_hash[REVS * 2]; static u64 rev_fn, *rev_vtbl;
 // OVERLAPPED: engine còn ghi vào đó sau khi hàm đã trả về, nên mỗi OVERLAPPED 20 byte của chương trình có một bản 32 byte sống lâu. Kết quả chép xuống ở lần gọi API kế tiếp.
-typedef struct { u64 status, bytes; u32 off, off_high; u64 event; u32 at; bool waiting; } Over;
+typedef struct { u64 status, bytes; u32 off, off_high; u64 event; u32 at, down[2]; bool waiting; } Over; // down: giá trị đã chép xuống lần cuối
 enum { OVERS = 1 << 15 };
 static Over *overs; static u32 over_n, over_hash[OVERS * 2]; static _Atomic int over_wait;
 static pthread_mutex_t over_mu = PTHREAD_MUTEX_INITIALIZER;
 static void over_down(Over *o) { // đang giữ over_mu
     u32 *p = (u32 *)(u64)o->at, st = (u32)__atomic_load_n(&o->status, __ATOMIC_ACQUIRE);
-    p[0] = st; p[1] = (u32)o->bytes;
+    p[0] = o->down[0] = st; p[1] = o->down[1] = (u32)o->bytes;
     bool w = st == 0x103;
     if (w != o->waiting) { o->waiting = w; atomic_fetch_add(&over_wait, w ? 1 : -1); }
 }
@@ -57,7 +57,8 @@ static Over *over_of(u32 at, bool start) { // start: một lượt đọc ghi m�
     bool fresh = !k;
     if (!k) { if (++over_n > OVERS) die("quá nhiều OVERLAPPED"); k = over_n; overs[k].at = at; over_hash[h] = k; }
     Over *o = &overs[k]; const u32 *p = (const u32 *)(u64)at;
-    if ((start || fresh) && !o->waiting) { o->status = p[0]; o->bytes = p[1]; o->off = p[2]; o->off_high = p[3]; o->event = wow_ptr64(p[4] & ~1u) | (p[4] & 1); }
+    if (fresh || (start && !o->waiting) || p[0] != o->down[0] || p[1] != o->down[1]) { // chương trình tự sửa Internal thì theo nó
+        o->down[0] = p[0]; o->down[1] = p[1]; o->status = p[0]; o->bytes = p[1]; o->off = p[2]; o->off_high = p[3]; o->event = wow_ptr64(p[4] & ~1u) | (p[4] & 1); }
     pthread_mutex_unlock(&over_mu);
     return o;
 }
@@ -927,7 +928,7 @@ static u64 thunk(Cpu *c, Nat *x, ApiFn fn, u32 *a, u32 sp) {
             bool back = *s == 'S';
             s += 2;
             u64 real = at < 0x10000 ? at : wow_ptr64(at);
-            if (at < 0x10000 || real != (u64)(i64)(i32)at || sts == 8) { v[n++] = real; break; }
+            if (at < 0x10000 || real != (u64)(i64)(i32)at || sts == 8 || (l->size32 == 8 && l->size64 == 8)) { v[n++] = real; break; } // FILE_SEGMENT_ELEMENT: hai bên cùng bố cục, và là mảng
             u8 *t = NULL;
             for (int k = 0; k < sames && !t; k++) if (same[k].at == at && same[k].l == l) t = same[k].tmp; // vào và ra là cùng một struct (VariantChangeType(&v, &v))
             if (!t) {

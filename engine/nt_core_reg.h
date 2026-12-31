@@ -9,14 +9,14 @@ enum { REG_SZ = 1, REG_EXPAND_SZ = 2, REG_BINARY = 3, REG_DWORD = 4, REG_MULTI_S
 typedef struct Val { struct Val *next; char *name; u32 hash, type, size; u8 *data; bool def; } Val; // chữ cất bằng UTF-16, như Windows. def: giá trị mặc định chưa ai đổi
 typedef struct Key { struct Key *next, *child, *up; char *name; u32 hash, max_data; Val *vals; u64 time; bool dead, vol, def; } Key; // vol: mất khi tắt máy
 typedef struct { Val *last; u64 epoch; } RegHint;
-typedef struct { Obj o; Key *k, *alt; RegHint *hint; } KeyObj;
+typedef struct { Obj o; Key *k, *alt; RegHint *hint; u32 watch; } KeyObj; // watch: bộ lọc và cỡ cây của lần RegNotifyChangeKeyValue đầu
 static u64 reg_epoch; // dưới reg_mu, đổi trước khi bỏ bất kỳ Val nào, kể cả replay
 static _Atomic u32 reg_hints;
 static Key hive[8] = { { .name = "HKCR" }, { .name = "HKCU" }, { .name = "HKLM" }, { .name = "HKU" }, { .name = "HKPD" }, { .name = "HKCC" }, { .name = "HKDD" }, { .name = "HKCULS" } };
 static Key *hkcr, *hkcr_user;
 #define USER_SID "S-1-5-21-0-1447642960-1-1001"
 MUTEX(reg_mu);
-static void reg_changed(Key *k);
+static void reg_changed(Key *k, u32 what); // what: 1 khóa con thêm hay mất, 4 giá trị đổi
 
 static u32 crc_table[256];
 static u32 crc32_of(u32 c, const void *p, size_t n) {
@@ -46,9 +46,9 @@ static Key *key_walk(Key *k, const char *path, bool make, bool *made) {
                 i = calloc(1, sizeof *i);
                 if (!i || !(i->name = strndup(path, n))) { free(i); log_error = E_MEMORY; return NULL; } i->hash = fold_hash(path, n); i->up = k; i->time = now_ft(); i->vol = k->vol; i->def = reg_default;
                 if (!reg_replay && !log_put(1, i, NULL, i->vol, NULL, 0)) { free(i->name); free(i); return NULL; }
-                Key **t = &k->child; while (*t && cmpi((*t)->name, i->name) < 0) t = &(*t)->next;
+                Key **t = &k->child; while (*t && upper_order((*t)->name, i->name) < 0) t = &(*t)->next;
                 i->next = *t; *t = i; if (made) *made = true;
-                if (!reg_replay) reg_changed(k);
+                if (!reg_replay) reg_changed(k, 1);
             }
             k = i;
         }
@@ -82,7 +82,7 @@ static bool val_set(Key *k, const char *name, u32 type, const void *data, u32 si
     free(v->data); v->data = d; v->size = size; v->type = type; v->def = reg_default; k->time = now_ft();
     // The allocation hint survives replacement by a shorter value.
     if (size > k->max_data) k->max_data = size;
-    if (!reg_replay) reg_changed(k);
+    if (!reg_replay) reg_changed(k, 4);
     return true;
 }
 typedef struct Gone { struct Gone *next; char *path, *name; } Gone; // khóa hay giá trị mặc định đã bị xóa: phải nhớ lại khi chép gọn
@@ -97,7 +97,7 @@ static u32 val_del(Key *k, const char *n) {
     for (Val **t = &k->vals; *t; t = &(*t)->next) if (*t == v) { *t = v->next; break; }
     if (!k->vals) k->max_data = 0;
     if (v->def) gone_add(k, v->name);
-    if (!reg_replay) reg_changed(k);
+    if (!reg_replay) reg_changed(k, 4);
     free(v->name); free(v->data); free(v);
     return 0;
 }
@@ -111,7 +111,7 @@ static void key_drop(Key *k) { // Key còn có thể nằm trong handle đang m�
 static void key_kill(Key *k) {
     if (!reg_replay && !log_put(2, k, NULL, 0, NULL, 0)) return;
     if (k->def) gone_add(k, NULL);
-    if (!reg_replay) reg_changed(k->up ? k->up : k);
+    if (!reg_replay) reg_changed(k->up ? k->up : k, 1);
     key_drop(k);
 }
 
@@ -145,9 +145,9 @@ static bool log_apply(const LogHead *h, const char *b) {
     if (!path || !name) { free(path); free(name); return false; }
     bool ok = true;
     if (h->op == 1) { k = key_by_path(path, true); if (!k) ok = false; else if (h->type) k->vol = true; }
-    else if (h->op == 2) { if ((k = key_by_path(path, false)) && k->up) { key_kill(k); reg_changed(k->up); } }
-    else if (h->op == 3) { if ((k = key_by_path(path, true))) { ok = val_set(k, name, h->type, data, h->data); if (ok) reg_changed(k); } else ok = false; }
-    else if (h->op == 4) { if ((k = key_by_path(path, false))) { val_del(k, name); reg_changed(k); } }
+    else if (h->op == 2) { if ((k = key_by_path(path, false)) && k->up) { key_kill(k); reg_changed(k->up, 1); } }
+    else if (h->op == 3) { if ((k = key_by_path(path, true))) { ok = val_set(k, name, h->type, data, h->data); if (ok) reg_changed(k, 4); } else ok = false; }
+    else if (h->op == 4) { if ((k = key_by_path(path, false))) { val_del(k, name); reg_changed(k, 4); } }
     else ok = false;
     free(path); free(name);
     return ok;
@@ -305,7 +305,7 @@ static void reg_defaults(void) {
         { INTL, "sShortDate", "M/d/yyyy" }, { INTL, "sLongDate", "dddd, MMMM d, yyyy" }, { INTL, "sTimeFormat", "h:mm:ss tt" }, { INTL "\\Geo", "Nation", "244" }, { "1 Keyboard Layout\\Preload", "1", "00000409" }, { "1 Environment", "TEMP", "C:\\Users\\vigil\\AppData\\Local\\Temp" }, { "1 Environment", "TMP", "C:\\Users\\vigil\\AppData\\Local\\Temp" },
         { "1 Volatile Environment", "USERNAME", "vigil" }, { "1 Volatile Environment", "APPDATA", "C:\\Users\\vigil\\AppData\\Roaming" }, { "1 Volatile Environment", "LOCALAPPDATA", "C:\\Users\\vigil\\AppData\\Local" }, { "1 Volatile Environment", "USERPROFILE", "C:\\Users\\vigil" },
         { SMF, "Common Documents", "C:\\Users\\Public\\Documents" }, { SMF, "Common AppData", "C:\\ProgramData" }, { SMF, "Common Desktop", "C:\\Users\\Public\\Desktop" }, { SMF, "Common Programs", "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs" },
-        { "0 Folder", "", "Folder" }, { "0 .exe", "", "exefile" }, { "0 exefile\\shell\\open\\command", "", "\"%1\" %*" }, { "0 .txt", "", "txtfile" }, { "0 .dll", "", "dllfile" }, { "0 CLSID", NULL, NULL }, { "0 Interface", NULL, NULL }, { "0 TypeLib", NULL, NULL },
+        { "0 Folder", "", "Folder" }, { "0 .exe", "", "exefile" }, { "0 exefile\\shell\\open\\command", "", "\"%1\" %*" }, { "0 .txt", "", "txtfile" }, { "0 .dll", "", "dllfile" }, { "0 CLSID", NULL, NULL }, { "0 Directory\\shell", "", "none" }, { "0 Interface", NULL, NULL }, { "0 TypeLib", NULL, NULL },
     };
     static const char *const home[][2] = { { "Personal", "Documents" }, { "AppData", "AppData\\Roaming" }, { "Local AppData", "AppData\\Local" }, { "Desktop", "Desktop" }, { "My Music", "Music" }, { "My Pictures", "Pictures" }, { "My Video", "Videos" }, { "{374DE290-123F-4565-9164-39C4925E467B}", "Downloads" }, { "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}", "Saved Games" },
         { "Favorites", "Favorites" }, { "Start Menu", "AppData\\Roaming\\Microsoft\\Windows\\Start Menu" }, { "Programs", "AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs" }, { "Startup", "AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup" }, { "Cache", "AppData\\Local\\Microsoft\\Windows\\INetCache" }, { "Fonts", NULL } };
@@ -316,7 +316,7 @@ static void reg_defaults(void) {
         if (path_component(p, "2 SOFTWARE\\Microsoft")) {
             char x86[544];
             snprintf(x86, sizeof x86, "2 SOFTWARE\\WOW6432Node%s", p + 10);
-            if (v[i][2]) reg_str(x86, v[i][1], v[i][2]); else key_walk(&hive[2], x86 + 2, true, NULL);
+            if (v[i][2]) reg_str(x86, v[i][1], v[i][1] && !strcmp(v[i][1], "ProgramFilesDir") ? "C:\\Program Files (x86)" : v[i][1] && !strcmp(v[i][1], "CommonFilesDir") ? "C:\\Program Files (x86)\\Common Files" : v[i][2]); else key_walk(&hive[2], x86 + 2, true, NULL);
         }
         if (v[i][2]) reg_str(p, v[i][1], v[i][2]); else key_walk(&hive[p[0] - '0'], p + 2, true, NULL);
     }
@@ -324,7 +324,8 @@ static void reg_defaults(void) {
         char full[256], rel[256]; snprintf(full, sizeof full, home[i][1] ? "C:\\Users\\vigil\\%s" : "C:\\Windows\\Fonts", home[i][1]); snprintf(rel, sizeof rel, home[i][1] ? "%%USERPROFILE%%\\%s" : "%%windir%%\\Fonts", home[i][1]);
         reg_str(SHF, home[i][0], full); reg_str(USF, home[i][0], rel); Val *u = val_find(key_walk(&hive[1], &USF[2], true, NULL), home[i][0]); if (u) u->type = REG_EXPAND_SZ;
     }
-    reg_dw(NTV, "CurrentMajorVersionNumber", 10); reg_dw(NTV, "CurrentMinorVersionNumber", 0); reg_dw(NTV, "UBR", WIN_UBR); reg_dw(NTV, "InstallDate", 1700000000);
+    static const char *const ntv[] = { NTV, "2 SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion" };
+    for (int i = 0; i < 2; i++) { reg_dw(ntv[i], "CurrentMajorVersionNumber", 10); reg_dw(ntv[i], "CurrentMinorVersionNumber", 0); reg_dw(ntv[i], "UBR", WIN_UBR); reg_dw(ntv[i], "InstallDate", 1700000000); }
     for (int i = 0; i < cpu_count(); i++) { char p[80]; snprintf(p, sizeof p, "2 HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\%d", i); reg_str(p, "ProcessorNameString", VG_CPU_BRAND); reg_str(p, "VendorIdentifier", VG_CPU_VENDOR); reg_str(p, "Identifier", vg_cpu_identifier()); reg_dw(p, "~MHz", VG_CPU_MHZ); reg_dw(p, "FeatureSet", 0x3d3e3fff); }
     reg_dw(WCV "\\Policies\\System", "EnableLUA", 1); reg_dw(WCV "\\Policies\\System", "ConsentPromptBehaviorAdmin", 5); reg_dw(CCS "\\Control\\Windows", "CSDVersion", 0);
     // No Windows pagefile path exists for host ZRAM or private cache files.
@@ -419,15 +420,15 @@ static void reg_enter(bool write_log) {
 static void reg_lock(void) { reg_enter(false); }
 
 // ---- báo thay đổi: RegNotifyChangeKeyValue báo một lần rồi thôi ----
-typedef struct Watch { struct Watch *next; Key *k; bool tree; u64 event, handle; } Watch;
+typedef struct Watch { struct Watch *next; Key *k; bool tree; u32 filter; u64 event, handle; } Watch;
 static Watch *watches;
 static u32 reg_watch_count;
 static int reg_notify_fd = -1, reg_stop_fd = -1;
-static void reg_notify(Key *k, u64 closed) { // đang giữ reg_mu
+static void reg_notify(Key *k, u64 closed, u32 what) { // đang giữ reg_mu
     if (!watches) return;
     for (Watch **p = &watches; *p;) {
         Watch *w = *p; Key *q = k; if (w->tree) while (q && q != w->k) q = q->up;
-        if (closed ? w->handle != closed : q != w->k) { p = &w->next; continue; }
+        if (closed ? w->handle != closed : q != w->k || !(w->filter & what)) { p = &w->next; continue; }
         reg_watch_count--;
         *p = w->next; signal_handle(w->event); handle_close(w->event); free(w);
     }
@@ -436,7 +437,7 @@ static void reg_notify(Key *k, u64 closed) { // đang giữ reg_mu
         while (write(reg_stop_fd, &one, sizeof one) < 0 && errno == EINTR) {}
     }
 }
-static void reg_changed(Key *k) { reg_notify(k, 0); }
+static void reg_changed(Key *k, u32 what) { reg_notify(k, 0, what); }
 static void *watch_main(void *u) {
     extern void role_worker(void) __attribute__((weak)); if (role_worker) role_worker();
     (void)u;
@@ -569,7 +570,26 @@ static void reg_fonts_init(void) {
     UNLOCK(reg_mu);
     gdi_font_entries(reg_font);
 }
+// Time Zones: 140 khóa, chỉ dựng khi có người hỏi tới
+static void reg_zones_init(void) {
+    reg_lock(); reg_default = reg_replay = true;
+    const unsigned year = ft_st(now_ft()).year;
+    for (size_t i = 0; i < sizeof zone_keys / sizeof *zone_keys; i++) {
+        const char *key = zone_keys[i].key; char p[160], text[96], daylight[40]; GuestTzi z; struct { i32 bias, standard, daylight; St standard_date, daylight_date; } tzi;
+        if (!zone_by_year(&z, key, year, false)) continue;
+        tzi.bias = z.bias; tzi.standard = z.standard_bias; tzi.daylight = z.daylight_bias; tzi.standard_date = z.standard_date; tzi.daylight_date = z.daylight_date;
+        const int off = -z.bias, m = abs(off); snprintf(daylight, sizeof daylight, "%s", key); char *s = strstr(daylight, "Standard"); if (s) memcpy(s, "Daylight", 8);
+        if (m) snprintf(text, sizeof text, "(UTC%c%02d:%02d) %s", off < 0 ? '-' : '+', m / 60, m % 60, key); else snprintf(text, sizeof text, "(UTC) %s", key);
+        for (int w = 0; w < 2; w++) {
+            snprintf(p, sizeof p, "2 SOFTWARE\\%sMicrosoft\\Windows NT\\CurrentVersion\\Time Zones\\%s", w ? "WOW6432Node\\" : "", key);
+            reg_str(p, "Display", text); reg_str(p, "Std", key); reg_str(p, "Dlt", daylight);
+            val_set(key_walk(&hive[2], p + 2, true, NULL), "TZI", REG_BINARY, &tzi, sizeof tzi);
+        }
+    }
+    reg_default = reg_replay = false; UNLOCK(reg_mu);
+}
 static void reg_fonts(const char *path) {
+    static pthread_once_t zones = PTHREAD_ONCE_INIT; if (path && strcasestr(path, "Time Zones")) pthread_once(&zones, reg_zones_init);
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     const char *base = path ? strrchr(path, '\\') : NULL;
     if (path && !cmpi(base ? base + 1 : path, "Fonts")) pthread_once(&once, reg_fonts_init);
@@ -583,8 +603,13 @@ static u32 reg_open(u64 h, const char *path, bool make, bool vol, u32 sam, u64 *
             !cmpi(k->up->name, "SOFTWARE") && !cmpi(k->name, "WOW6432Node")) k = k->up;
         path = wow_path(k, path, sam, wow, sizeof wow);
         Key *a2 = alt, *t = walk2(k, &a2, path);
-        if (!t && make) { t = key_walk(k, path, true, &made); if (t && made && vol && !t->vol && log_put(1, t, NULL, 1, NULL, 0)) t->vol = true; }
-        if (log_error) rc = log_error; else if (!t) rc = E_NOFILE; else { *out = keyobj_new(t, a2); if (!*out) rc = E_MEMORY; else if (disp) *disp = made ? 1 : 2; }
+        if (!t && make && !vol) { // khóa thường không sống được dưới khóa chỉ tồn tại tới lúc tắt máy
+            Key *q = k; const char *s = path; while (s && *s) { while (*s == '\\') s++; size_t n = strcspn(s, "\\"); Key *next = n ? key_child(q, s, n) : NULL; if (!next) break; q = next; s += n; }
+            if (q->vol && q != &hive[2]) rc = 1021;
+        }
+        if (k == &hive[2] && path && (path_component(path, "SAM\\SAM") || path_component(path, "SECURITY"))) rc = E_ACCESS;
+        if (rc) t = NULL; else if (!t && make) { t = key_walk(k, path, true, &made); if (t && made && vol && !t->vol && log_put(1, t, NULL, 1, NULL, 0)) t->vol = true; }
+        if (rc) {} else if (log_error) rc = log_error; else if (!t) rc = E_NOFILE; else { *out = keyobj_new(t, a2); if (!*out) rc = E_MEMORY; else if (disp) *disp = made ? 1 : 2; }
     }
     if (rc && out) *out = 0;
     REG_END();
@@ -615,7 +640,7 @@ F(RegCloseKey) {
     Obj *o = handle_get(h, OBJ_KEY);
     if (!o) return E_HANDLE;
     LOCK(reg_mu);
-    if (handle_close(h)) reg_notify(NULL, h);
+    if (handle_close(h)) reg_notify(NULL, h, 0);
     UNLOCK(reg_mu);
     obj_put(o);
     return 0;
@@ -631,6 +656,7 @@ F(RegFlushKey) {
 F(RegNotifyChangeKeyValue) { // (khóa, cả cây, lọc, event, không chờ)
     u64 ev = arg(c, 3), dup = 0; Obj *own = NULL; bool async = U32(4);
     extern Obj *event_new(bool manual, bool set);
+    if (U32(2) & ~0x1000000Fu || (async && !ev)) return E_PARAM;
     if (async) { Obj *o = handle_get(ev, OBJ_ANY); if (!o) return E_HANDLE; if (!(dup = handle_new(o))) { obj_put(o); return E_MEMORY; } }
     else {
         own = event_new(true, false);
@@ -643,7 +669,9 @@ F(RegNotifyChangeKeyValue) { // (khóa, cả cây, lọc, event, không chờ)
         Watch *w = reg_watch_count < 65536 ? malloc(sizeof *w) : NULL;
         if (!w || !reg_watch_start()) { free(w); rc = E_MEMORY; }
         else {
-            *w = (Watch){ watches, k, U32(1), dup, arg(c, 0) }; watches = w;
+            u32 mode = (U32(2) & 15) | (U32(1) ? 0x100 : 0) | 0x200; // gọi lại trên cùng handle: Windows giữ nguyên bộ lọc của lần đầu
+            if (hold) { KeyObj *o = (KeyObj *)hold; if (o->watch) mode = o->watch; else o->watch = mode; }
+            *w = (Watch){ watches, k, mode & 0x100, mode & 15, dup, arg(c, 0) }; watches = w;
             reg_watch_count++;
             log_read(); // không bỏ sót thay đổi giữa lần đọc đầu và lúc gắn inotify
         }
@@ -708,7 +736,7 @@ AW(RegQueryValueEx) {
     }
     REG_END();
 }
-AW(RegQueryValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = walk2(k, &alt, wow_path(k, p, 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, NULL) : NULL; rc = v ? val_out(v, NULL, P(void, 2), P(u32, 3), w) : E_NOFILE; } REG_END(); }
+AW(RegQueryValue) { STR(p, 1); REG_BEGIN(k, arg(c, 0)); char wow[PMAX]; if (!rc) { Key *t = walk2(k, &alt, wow_path(k, p, 0, wow, sizeof wow)); Val *v = t ? find2(t, alt, NULL) : NULL; static u8 none[2]; const Val empty = { .type = REG_SZ, .size = 2, .data = none }; rc = t ? val_out(v ? v : &empty, NULL, P(void, 2), P(u32, 3), w) : E_NOFILE; } REG_END(); } // khóa có mà chưa đặt giá trị mặc định: chuỗi rỗng
 // RegGetValue reports an upper bound on a sizing call for raw strings. Once
 // the data fits, count only the terminator actually missing in the value.
 static u32 reg_get_out(const Val *v, u32 flags, u32 *type, u8 *out, u32 *cb, bool w) {
@@ -779,11 +807,13 @@ static u32 reg_store(Key *k, const char *name, u32 type, const void *data, u32 s
     size_t len = name ? strlen(name) : 0;
     if (len > UINT32_MAX || !vsvc_reg_size(PMAX, (u32)len, size)) return E_MEMORY;
     if (!is_text(type) || w) return val_set(k, name, type, data, size) ? 0 : E_MEMORY;
+    const bool open = size && ((const char *)data)[size - 1]; // bản A tự thêm số 0 mà chương trình quên
     size_t n = dec8(data, size, NULL, 0, NULL, NULL);
-    if (n > UINT32_MAX / 2 || !vsvc_reg_size(PMAX, (u32)len, (u32)n * 2)) return E_MEMORY;
+    if (n + 1 > UINT32_MAX / 2 || !vsvc_reg_size(PMAX, (u32)len, (u32)n * 2)) return E_MEMORY;
     u16 *t = malloc(n * 2 + 2);
     if (!t) return E_MEMORY;
     dec8(data, size, t, n, NULL, NULL);
+    if (open) t[n++] = 0;
     bool ok = val_set(k, name, type, t, (u32)n * 2);
     free(t);
     return ok ? 0 : E_MEMORY;

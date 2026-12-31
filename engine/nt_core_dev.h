@@ -63,10 +63,16 @@ static u32 any_ioctl(Cpu *c, u64 h, int op, u32 code, const void *in, u32 nin, v
     }
     obj_put(o); set_err(c, old); return st;
 }
+static void file_sparse(u64 h, bool on) {
+    File *f = (File *)handle_get(h, OBJ_FILE); struct stat st; FileMeta m; if (!f) return;
+    if (f->fd >= 0 && f->type == FT_DISK && !fstat(f->fd, &st)) { meta_read(f->host, f->fd, &st, &m); if (!!(m.attr & FA_SPARSE) != on) { m.attr ^= FA_SPARSE; meta_write(f->host, f->fd, &st, &m, !(st.st_mode & 0222)); } }
+    obj_put(&f->o);
+}
 F(DeviceIoControl) { // (tay cầm, mã, vào, cỡ, ra, cỡ, *đã trả, OVERLAPPED)
     Ov *ov = P(Ov, 7); DevIo q = { .iosb = (u64)ov, .event = ov ? ov->event : 0, .ctx = (u64)ov }; u64 info;
     u32 st = any_ioctl(c, arg(c, 0), U32(1) >> 16 == 9 ? DEV_FSCTL : DEV_IOCTL, U32(1), P(void, 2), U32(3), P(void, 4), U32(5), &info, ov ? &q : NULL);
     if (P(u32, 6) && st != 0x103) *P(u32, 6) = (u32)info;
+    if (!st && U32(1) == 0x900C4) file_sparse(arg(c, 0), !P(u8, 2) || !U32(3) || *P(u8, 2)); // FSCTL_SET_SPARSE
     return st == 0x103 || st >> 31 ? fail(c, nt_to_win(st)) : 1;
 }
 static u64 nt_ioctl(Cpu *c, int op) { // tay cầm, sự kiện, APC, ngữ cảnh, khối trạng thái, mã, vào, cỡ, ra, cỡ

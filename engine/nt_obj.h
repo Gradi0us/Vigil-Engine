@@ -86,7 +86,7 @@ typedef struct File {
 Obj *dev_obj(const DevOps *ops, void *data, u32 access, u8 type); // type: 1 đĩa, 2 thiết bị ký tự
 void dev_finish(File *f, const DevIo *q, u32 status, u64 info);
 // pages: mỗi trang một byte. SEC_RESERVE: 1 là đã cam kết. image (SEC_IMAGE): quyền PAGE_*. dev, ino, next: vùng của tệp thật
-typedef struct Mapping { Obj o; int fd; u64 size; u32 prot; u64 base; int hold; char *name; bool gpu_shared; bool image; u8 *pages; dev_t dev; ino_t ino; struct Mapping *next; } Mapping; // dữ liệu nằm từ byte base của fd; hold: tệp giữ tên chung, -1 nếu không có
+typedef struct Mapping { Obj o; int fd; u64 size; u32 prot; u64 base; int hold; char *name; bool gpu_shared; bool image; u8 *pages; } Mapping; // dữ liệu nằm từ byte base của fd; hold: tệp giữ tên chung, -1 nếu không có
 Obj *file_obj(int fd, u32 access, u32 flags, Pipe *pipe, const char *host);
 u64 file_wrap(int fd, u32 access, u32 flags, Pipe *pipe);
 void io_done(File *f, u64 overlapped, u32 err, u32 bytes); // err là mã lỗi Windows. Gọi được từ mọi luồng
