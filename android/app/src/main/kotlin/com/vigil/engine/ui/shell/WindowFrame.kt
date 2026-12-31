@@ -37,7 +37,7 @@ internal class WindowFrame(
     private val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = col.edge
         style = Paint.Style.STROKE
-        strokeWidth = line
+        strokeWidth = Ui.dp(c, .5f)
     }
     private val lights = Lights(c)
     var active = false
@@ -76,6 +76,8 @@ internal class WindowFrame(
         pivotX = 0f
         pivotY = 0f
         clipToOutline = true
+        outlineAmbientShadowColor = col.scrim
+        outlineSpotShadowColor = col.scrim
         outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(v: View, outline: Outline) {
                 outline.setRoundRect(0, 0, width, height, radius)
@@ -93,7 +95,8 @@ internal class WindowFrame(
 
     override fun dispatchDraw(canvas: Canvas) {
         super.dispatchDraw(canvas)
-        canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, border)
+        val d = border.strokeWidth / 2
+        canvas.drawRoundRect(d, d, width - d, height - d, radius - d, radius - d, border)
     }
 
     private fun display() {

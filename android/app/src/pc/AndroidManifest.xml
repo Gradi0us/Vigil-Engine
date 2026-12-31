@@ -10,6 +10,6 @@
         <meta-data android:name="google_analytics_automatic_screen_reporting_enabled" android:value="false" />
         <receiver android:name=".ReportReceiver" android:exported="false" />
         <activity android:name=".MainActivity" android:process=":desk" android:hardwareAccelerated="true"
-            android:screenOrientation="sensorLandscape" />
+            android:noHistory="true" android:excludeFromRecents="true" android:screenOrientation="sensorLandscape" />
     </application>
 </manifest>

@@ -24,8 +24,9 @@ internal class Wallpaper(private val a: DesktopActivity, private val root: Frame
     private val layer = FrameLayout(a)
     private val clock = label(a, Type.TITLE * 2, 500)
     private val date = label(a, Type.BODY, 600)
-    private val stats = Rings(a)
+    private val stats = UsageRings(a)
     private val icons = GridView(a)
+    private val widgets = ArrayList<View>(2)
     private val bitmap = BitmapBackdrop(root)
     val behind = StackBackdrop(bitmap)
     private var paperOf: Bitmap? = null
@@ -37,13 +38,21 @@ internal class Wallpaper(private val a: DesktopActivity, private val root: Frame
         layer.addView(wall, -1, -1)
         val info = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            addView(date)
-            addView(clock)
+            gravity = Gravity.CENTER_VERTICAL
+            for (line in arrayOf(date, clock)) {
+                line.maxLines = 1
+                line.ellipsize = android.text.TextUtils.TruncateAt.END
+                line.setAutoSizeTextTypeUniformWithConfiguration(minOf(dp(Type.NOTE), line.textSize.toInt() - 1), line.textSize.toInt(), 1,
+                    android.util.TypedValue.COMPLEX_UNIT_PX)
+                addView(line, -1, if (line === date) dp(22) else dp(52))
+                line.gravity = Gravity.CENTER_VERTICAL
+            }
         }
         fun widget(top: Int, height: Int, child: View) {
             val pane = GlassPane(a, GlassStyle.PANEL, bitmap)
-            pane.addView(child, -1, -1)
+            widgets.add(pane)
+            val pad = dp(16)
+            pane.addView(child, LayoutParams(-1, -1).apply { setMargins(pad, pad, pad, pad) })
             layer.addView(pane, LayoutParams(dp(220), dp(height)).apply {
                 leftMargin = dp(28)
                 topMargin = dp(top)
@@ -52,31 +61,64 @@ internal class Wallpaper(private val a: DesktopActivity, private val root: Frame
         widget(52, 106, info)
         widget(170, 92, stats)
         icons.apply {
-            numColumns = GridView.AUTO_FIT
-            columnWidth = dp(92)
-            verticalSpacing = dp(6)
-            setPadding(0, dp(44), dp(16), dp(80))
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            verticalSpacing = dp(4)
+            setPadding(0, dp(44), dp(16), dp(70))
+            addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+                if (r-l != or-ol || b-t != ob-ot) refresh()
+            }
             selector = android.graphics.drawable.ColorDrawable()
         }
-        layer.addView(icons, LayoutParams(dp(476), -1, Gravity.END))
+        layer.addView(icons, LayoutParams(dp(496), -1, Gravity.END))
+    }
+    fun insets(left: Int, right: Int) {
+        for (view in widgets) {
+            val lp = view.layoutParams as LayoutParams
+            val x = maxOf(dp(28), left + dp(8))
+            if (lp.leftMargin != x) { lp.leftMargin = x; view.requestLayout() }
+        }
+        val space = maxOf(dp(16), right + dp(8))
+        if (icons.paddingRight != space) {
+            icons.setPadding(0, dp(44), space, dp(70))
+            if (icons.width > 0) refresh()
+        }
     }
     fun tick(time: String, day: String) {
         clock.text = time
         date.text = day
-        stats.read(a)
+        stats.read()
     }
     fun refresh() {
         clock.setTextColor(Ui.colors(a).text)
         date.setTextColor(Ui.colors(a).text)
+        stats.theme()
         val data = a.shelf.programs.take(15)
-        val mark = ScrollMark.capture(icons, (icons.topItem() as? Program)?.exe?.path)
-        icons.adapter = ProgramTiles(a, data, false, true)
+        val mark = iconMark()
+        val columns = ((icons.width - icons.paddingRight) / dp(112)).coerceIn(1, 4)
+        val rows = ((icons.height - icons.paddingTop - icons.paddingBottom) / dp(86)).coerceAtLeast(1)
+        val paths = desktopOrder(data.size, columns, rows)
+        val tiles = ProgramTiles(a, data, false, true)
+        icons.numColumns = columns
+        icons.adapter = object : BaseAdapter() {
+            override fun getCount() = paths.size
+            override fun getItem(position: Int) = data.getOrNull(paths[position])
+            override fun getItemId(position: Int) = paths[position].toLong()
+            override fun areAllItemsEnabled() = false
+            override fun isEnabled(position: Int) = paths[position] < data.size
+            override fun getView(position: Int, old: View?, parent: android.view.ViewGroup): View {
+                if (!isEnabled(position)) return Space(a).apply { minimumHeight = dp(82) }
+                return tiles.getView(paths[position], old, parent).apply { layoutDirection = View.LAYOUT_DIRECTION_LTR }
+            }
+        }
         val place = a.shelf.place
-        (mark ?: place.mark?.takeIf { place.page.isEmpty() })?.restore(icons, data.map { it.exe.path }, place.selected)
+        (mark ?: place.mark?.takeIf { place.page.isEmpty() })?.restore(icons, paths.map { data.getOrNull(it)?.exe?.path.orEmpty() }, place.selected)
     }
-    fun remember() {
-        a.shelf.place.mark = ScrollMark.capture(icons, (icons.topItem() as? Program)?.exe?.path)
+    private fun iconMark(): ScrollMark? {
+        val last = icons.firstVisiblePosition + icons.numColumns - 1
+        if (last !in 0 until icons.count) return null
+        return ScrollMark.capture(icons, (icons.getItemAtPosition(last) as? Program)?.exe?.path)
     }
+    fun remember() { a.shelf.place.mark = iconMark() }
     fun setGuests(any: Boolean) {
         if (any != guests) {
             guests = any

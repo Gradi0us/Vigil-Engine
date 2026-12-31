@@ -55,6 +55,9 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     private var openingProgram = false
     private val departure = GameDeparture(this, ::quiet)
     private val launch = HomeLaunch()
+    private val shortcut = PinnedGame()
+    private var entry = false
+    private var welcome = false
     private var environment: EnvironmentUi? = null
     private val plug = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) { apps.storageChanged() }
@@ -68,6 +71,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         if (state != null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
             intent.removeExtra(RUN)
         }
+        receiveEntry(intent, state != null)
         openingProgram = intent.hasExtra(RUN)
         Look.initLanguage(this)
         shelf = ProgramShelf(this, state)
@@ -76,7 +80,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         window.attributes = window.attributes.apply { layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES }
 
         window.setBackgroundDrawable(null)
-        box = FrameLayout(this)
+        box = DesktopRoot(this)
         scene = Scene(box)
         screen = ScreenView(this, wide, high)
         screen.visibility = View.INVISIBLE
@@ -90,14 +94,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
         apps = AppRegistry(this, box)
         setContentView(box)
         val fresh = state == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
-        if (fresh && !openingProgram && !Store.prefs(this).getBoolean("intro.pc", false)) {
-            lateinit var boot: BootView
-            boot = BootView(this, apps.bar::spot) {
-                box.post { box.removeView(boot) }
-                if (!isDestroyed && !apps.hasHost && !openingProgram && shown && !intent.hasExtra(RUN)) shelf.library.welcome()
-            }
-            box.addView(boot, -1, -1)
-        }
+        welcome = fresh && !openingProgram && !shortcut.pending && !apps.hasHost
         if (openingProgram) screen.visibility = View.VISIBLE
         else apps.start(state == null)
     }
@@ -137,12 +134,12 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     override fun rumble(pad: Int, low: Int, high: Int) {}
     override fun renew() {}
 
-    internal fun run(p: Program, forced: Boolean? = null) {
+    internal fun run(p: Program, forced: Boolean? = null, fromShortcut: Boolean = false) {
         if (departure.leaving || isDestroyed || isFinishing) return
         if (!p.exe.canRead()) { toast(t("Không đọc được ${p.exe.name}", "Cannot read ${p.exe.name}")); return }
         val drive = try { GameDrive.read(filesDir, p.exe) }
             catch (e: Exception) { toast(e.userText()); return }
-        if (drive.slot != 0 && forced == false) {
+        if (!fromShortcut && drive.slot != 0 && forced == false) {
             toast(t("Game dùng PC riêng. Mở toàn màn hình hoặc chọn PC chung để mở cửa sổ.",
                 "This game uses a private PC. Open full screen or choose Shared PC for windowed play."))
             return
@@ -203,6 +200,7 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     }
 
     override fun onPause() {
+        shortcut.take()
         environment?.closePrompt()
         environment = null
         launch.clear()
@@ -229,11 +227,40 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     }
     override fun onNewIntent(i: Intent?) {
         super.onNewIntent(i)
-        if (i != null && i.hasExtra(RUN)) {
+        if (i == null) return
+        receiveEntry(i, false)
+        if (i.hasExtra(RUN)) {
             openingProgram = true
             openRequestedWindow(i)
         }
     }
+    private fun receiveEntry(request: Intent, restored: Boolean) {
+        val history = request.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        val pinned = shortcut.offer(request.action, restored, history)
+        entry = packageName == "com.vigil.pc" && !restored && !history &&
+            (pinned || request.action == Intent.ACTION_MAIN)
+        if (pinned) welcome = false
+    }
+
+    internal fun libraryScanned(success: Boolean) {
+        val key = shortcut.take() ?: return
+        if (!success || !shown || isFinishing || departure.leaving) return
+        val game = PinnedGame.target(this, key, shelf.programs)
+        if (game == null) {
+            apps.open("library")
+            toast(t("Không tìm thấy game. Kiểm tra ổ lưu trữ hoặc ghim lại từ kho.",
+                "Game unavailable. Check storage or pin it again from the library."))
+            return
+        }
+        val running = guests.wins.firstOrNull { guests.owner(it)?.exe == game.exe }
+        if (running != null) guests.raise(running)
+        else {
+            val prefs = Store.prefs(this)
+            val full = prefs.getBoolean("man." + game.exe.path, true)
+            run(game, full, fromShortcut = true)
+        }
+    }
+
     private fun openRequestedWindow(request: Intent) {
         val path = request.getStringExtra(RUN)
         request.removeExtra(RUN)
@@ -283,9 +310,20 @@ class DesktopActivity : Activity(), SurfaceHolder.Callback, Engine.Listener {
     override fun onResume() {
         super.onResume()
         if (departure.resume() && !gameRunning()) toast(t("Game đã đóng trước khi hiện hình.", "The game closed before its first frame."))
-        listen()
-        val explicitLaunch = openingProgram
+        val explicitLaunch = openingProgram || shortcut.pending
         openingProgram = false
+        val resume = entry
+        entry = false
+        if (resume && departure.resumeGameIfRunning()) {
+            shortcut.take()
+            welcome = false
+            if (departure.leaving) return
+        }
+        listen()
+        if (welcome) {
+            welcome = false
+            shelf.library.welcome()
+        }
         shelf.reload()
         shelf.worker.execute {
             explainGameExit(explicitLaunch)

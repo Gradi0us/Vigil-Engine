@@ -132,7 +132,6 @@ internal class ProgramTiles(
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             val gap = px(if (covers) 6 else 4)
-            setPadding(gap, gap, gap, gap)
             val image = ImageView(a).apply {
                 background = rounded(col.fill, Dim.CONTROL_R)
                 clipToOutline = true
@@ -141,7 +140,7 @@ internal class ProgramTiles(
             addView(image, if (covers) -1 else px(54), px(if (covers) 144 else 54))
             addView(label(a, Type.SECTION, 600, if (desktop) col.onAccent else col.text).apply {
                 gravity = if (covers) Gravity.START else Gravity.CENTER
-                maxLines = if (covers) 1 else 2
+                maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(0, gap, 0, 0)
                 if (desktop) setShadowLayer(px(3).toFloat(), 0f, 1f, col.scrim)
@@ -149,6 +148,8 @@ internal class ProgramTiles(
         }
         tile.interactive(game.name)
         tile.background = if (game.exe.path == a.shelf.place.selected) tile.rounded(col.select) else null
+        val pad = tile.px(if (covers) 6 else 4)
+        tile.setPadding(pad, pad, pad, pad)
         a.shelf.icon(game, tile.getChildAt(0) as ImageView, covers)
         (tile.getChildAt(1) as TextView).text = game.name
         tile.setOnTouchListener(ProgramDrag(game))
@@ -158,7 +159,7 @@ internal class ProgramTiles(
     }
 }
 
-internal class LibraryApp(a: DesktopActivity) : DesktopApp(a, "library", AppIcon.Kind.LIBRARY, 674, 244) {
+internal class LibraryApp(a: DesktopActivity) : DesktopApp(a, "library", AppIcon.Kind.LIBRARY, 674, 264) {
     override val name get() = t("Kho game", "Game library")
     private var filter = "all"
     private var query = ""
@@ -169,6 +170,7 @@ internal class LibraryApp(a: DesktopActivity) : DesktopApp(a, "library", AppIcon
     private lateinit var search: SearchField
     private val add get() = t("Thêm game", "Add game")
     override fun build() {
+        side.plain = true
         side.items = listOf(
             Sidebar.Item("all", Icon.GRID, palette.accent, t("Tất cả", "All")),
             Sidebar.Item("recent", Icon.CLOCK, palette.accent, t("Gần đây", "Recent")),
@@ -224,6 +226,8 @@ internal class LibraryApp(a: DesktopActivity) : DesktopApp(a, "library", AppIcon
         val view = GridView(a).apply {
             numColumns = GridView.AUTO_FIT
             columnWidth = dp(114)
+            stretchMode = GridView.STRETCH_COLUMN_WIDTH
+            gravity = Gravity.CENTER_HORIZONTAL
             selector = ColorDrawable()
             setPadding(dp(10), dp(6), dp(10), dp(8))
             adapter = ProgramTiles(a, data, true)

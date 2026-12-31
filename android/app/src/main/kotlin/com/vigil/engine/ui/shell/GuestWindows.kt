@@ -128,10 +128,23 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
     private fun show(next: List<Win>) {
         val before = wins
         val previous = front
+        val movedOnly = next.size == before.size && next.indices.all { i ->
+            val old = before[i]
+            val w = next[i]
+            old.h == w.h && old.pid == w.pid && old.state == w.state && old.title == w.title
+        }
         val launched = next.any { !it.small && it.pid in waiting && it.active }
         for (w in next) if (!w.small && w.r > w.l) free(w.pid)
         wins = next
         val active = front
+        if (movedOnly && !launched && before.isNotEmpty()) {
+            if (active != null && a.apps.front == null && active != previous) a.apps.guestFront(area(active))
+            a.apps.dock.checkOverlap()
+            a.apps.bar.refresh()
+            a.paper.peek()
+            return
+        }
+        if (launched) a.apps.dock.unpin()
         if (active != null && (launched || previous?.h != active.h || previous.pid != active.pid ||
             a.apps.front == null && active != previous)) a.apps.guestFront(area(active))
         for (w in before) {
@@ -144,6 +157,11 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
         for (w in next) if (w.small && previews[w.h] == null) look(w)?.let { previews[w.h] = it }
         a.paper.setGuests(next.any { !it.small })
         a.apps.changed()
+    }
+    fun touches(w: Win, dock: Box): Boolean {
+        val k = screen.width.toFloat() / wide
+        val q = screen.height.toFloat() / high
+        return dock.touches(screen.left + w.l*k, screen.top + w.t*q, screen.left + w.r*k, screen.top + w.b*q)
     }
     fun area(w: Win): RectF {
         val k = screen.width.toFloat() / wide

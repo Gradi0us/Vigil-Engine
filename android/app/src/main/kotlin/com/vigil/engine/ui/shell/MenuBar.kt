@@ -11,7 +11,6 @@ import com.vigil.engine.ui.kit.*
 import com.vigil.engine.ui.theme.*
 import android.graphics.Canvas
 import android.graphics.Paint
-import android.graphics.Path
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.BatteryManager
@@ -43,40 +42,37 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
     }
 
     init {
-        addView(GlassPane(a, GlassStyle.MENU_BAR, apps.behind), -1, px(Dim.MENU_BAR))
-        rail.setPadding(px(7), 0, px(10), 0)
+        // Cắt phần viền kính ra ngoài thanh, kể cả khi đổi mật độ màn hình.
+        val bleed = px(2)
+        val strip = FrameLayout(a)
+        strip.addView(GlassPane(a, GlassStyle.MENU_BAR, apps.behind), LayoutParams(-1, -1).apply {
+            setMargins(-bleed, -bleed, -bleed, -bleed)
+        })
+        addView(strip, -1, px(Dim.MENU_BAR))
+        safeMargin(0)
         addView(rail, -1, -1)
         rebuild()
     }
-    private inner class Status(private val icon: Icon?) : View(a) {
+    fun safeMargin(inset: Int) {
+        val pad = maxOf(px(8), inset)
+        rail.setPadding(pad, 0, pad, 0)
+    }
+    private inner class Status(private val icon: Icon) : View(a) {
         val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = col.text
             style = Paint.Style.STROKE
             strokeWidth = Ui.dp(a, 1.5f)
             strokeCap = Paint.Cap.ROUND
         }
-        private val mark = Path().apply {
-            moveTo(-8f, -6f); lineTo(0f, 7f); lineTo(8f, -6f)
-            moveTo(-3f, -6f); lineTo(0f, -1f); lineTo(3f, -6f)
-        }
         var level = 0f
         override fun onDraw(canvas: Canvas) {
             val x = width / 2f
             val y = Ui.dp(a, Dim.MENU_BAR) / 2f
             val d = resources.displayMetrics.density
-            if (icon == null) {
-                canvas.save()
-                canvas.translate(x, y)
-                canvas.scale(d, d)
-                pen.strokeWidth = 1.5f
-                canvas.drawPath(mark, pen)
-                canvas.restore()
-            } else {
-                icon.draw(canvas, x, y, 18*d, pen.color)
-                if (icon == Icon.BATTERY) {
-                    pen.style = Paint.Style.FILL
-                    canvas.drawRect(x-6*d, y-2*d, x+(-6+10*level)*d, y+2*d, pen)
-                }
+            icon.draw(canvas, x, y, 20*d, pen.color)
+            if (icon == Icon.BATTERY) {
+                pen.style = Paint.Style.FILL
+                canvas.drawRect(x-6*d, y-2*d, x+(-6+10*level)*d, y+2*d, pen)
             }
         }
     }
@@ -85,21 +81,28 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
         gravity = Gravity.CENTER
         setSingleLine()
         ellipsize = android.text.TextUtils.TruncateAt.END
-        setPadding(px(8), 0, px(8), px(12))
+        setPadding(px(10), 0, px(10), px(Dim.MENU_BAR_HIT - Dim.MENU_BAR))
     }
     private fun menu(button: View, name: String, rows: () -> List<MenuItem>) {
         buttons.add(button)
         groups.add(rows)
         button.interactive(name)
         button.setOnClickListener { apps.popup(it, rows()) }
-        rail.addView(button, Line(if (button is Status) px(Dim.HIT) else -2, px(Dim.HIT)))
+        rail.addView(button, Line(if (button is ImageView) px(Dim.HIT) else -2, px(Dim.HIT)))
     }
     fun rebuild() {
         rail.removeAllViews()
         buttons.clear()
         groups.clear()
         selected = -1
-        menu(Status(null), "Vigil", ::systemItems)
+        val mark = ImageView(a).apply {
+            setImageResource(R.drawable.ic_vigil_mark)
+            imageTintList = android.content.res.ColorStateList.valueOf(col.text)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            val pad = px((Dim.HIT - 20) / 2)
+            setPadding(pad, px(4), pad, px(16))
+        }
+        menu(mark, "Vigil", ::systemItems)
         title = word("Vigil", 600).apply { maxWidth = px(140) }
         menu(title, "Vigil", ::application)
         for (name in listOf(file, edit, view, window, help)) {
@@ -129,6 +132,26 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
             !it.small && guests.area(it).top < px(Dim.MENU_BAR) && it.r - it.l > a.wide / 2
         }
         visibility = if (cover) INVISIBLE else VISIBLE
+    }
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // Chừa đủ chỗ cho đồng hồ ngay cả khi tên cửa sổ Windows rất dài.
+        val available = MeasureSpec.getSize(widthMeasureSpec) - rail.paddingLeft - rail.paddingRight
+        val free = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        val row = MeasureSpec.makeMeasureSpec(px(Dim.HIT), MeasureSpec.EXACTLY)
+        var used = 0
+        for (i in 0 until rail.childCount) {
+            val item = rail.getChildAt(i)
+            if (item === title || item.visibility == GONE) continue
+            val fixed = item.layoutParams.width
+            if (fixed >= 0) used += fixed
+            else {
+                item.measure(free, row)
+                used += item.measuredWidth
+            }
+        }
+        val limit = (available - used).coerceIn(px(Dim.HIT), px(140))
+        if (title.maxWidth != limit) title.maxWidth = limit
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
     private fun systemItems() = buildList {
         add(MenuItem(t("Về máy này", "About this PC"), Icon.INFO) { apps.about() })
@@ -234,11 +257,6 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
         e.action = old
     }
 
-    fun spot(): FloatArray? {
-        val b = buttons.first()
-        if (b.width == 0) return null
-        return floatArrayOf(b.x + b.width/2, px(Dim.MENU_BAR)/2f, px(Dim.MENU_BAR).toFloat())
-    }
     private fun tick() {
         val locale = Look.locale()
         val now = java.util.Date()
