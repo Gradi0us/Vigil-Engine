@@ -20,11 +20,20 @@ internal data class SafeArea(
         constructor(radius: Int) : this(radius, radius, radius, radius)
     }
 
+    // Căn mép ô ngoài cùng theo phần chữ của đồng hồ.
+    fun iconRight(clockPadding: Int) = maxOf(right, barRight + clockPadding)
+
     fun windowBounds(width: Int, height: Int) = Box(
         windowLeft.toFloat(), windowTop.toFloat(),
         (width - windowLeft - windowRight).coerceAtLeast(0).toFloat(),
         (height - windowTop - windowBottom).coerceAtLeast(0).toFloat()
     )
+
+    /** Chừa chỗ kể cả khi Dock đang trượt hoặc bị một cửa sổ khác che. */
+    fun initialBounds(width: Int, height: Int, dockHeight: Int, gap: Int) =
+        windowBounds(width, height).apply {
+            h = minOf(h, height - dockBottom - dockHeight - gap - y).coerceAtLeast(0f)
+        }
 
     companion object {
         // Góc trái trên có tâm (r, r). Làm tròn ra ngoài để chữ không chạm cung.
@@ -76,7 +85,10 @@ internal class SafeAreaListener(private val update: (SafeArea) -> Unit) : View.O
             SafeArea.Edges(cut.safeInsetLeft, cut.safeInsetTop, cut.safeInsetRight, cut.safeInsetBottom)
         val g = if (Build.VERSION.SDK_INT >= 30) insets.getInsets(WindowInsets.Type.systemGestures())
             else insets.systemGestureInsets
-        val gestures = SafeArea.Edges(g.left, g.top, g.right, g.bottom)
+        val mandatory = if (Build.VERSION.SDK_INT >= 30)
+            insets.getInsetsIgnoringVisibility(WindowInsets.Type.mandatorySystemGestures())
+        else insets.mandatorySystemGestureInsets
+        val gestures = SafeArea.Edges(g.left, g.top, g.right, maxOf(g.bottom, mandatory.bottom))
         val area = if (Build.VERSION.SDK_INT >= 31) {
             // Android trả góc theo hướng hiển thị hiện tại, kể cả khi xoay 180 độ.
             fun radius(position: Int) = insets.getRoundedCorner(position)?.radius ?: 0

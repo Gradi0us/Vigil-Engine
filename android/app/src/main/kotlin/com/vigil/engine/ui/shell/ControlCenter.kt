@@ -22,11 +22,24 @@ internal class ControlCenter(private val a: DesktopActivity, private val apps: A
     private var closing = false
     val visible get() = layer != null
     private val prefs = Store.prefs(a)
+    fun insets(safe: SafeArea) {
+        val shield = layer ?: return
+        shield.setPadding(safe.windowLeft, safe.windowTop, safe.windowRight, safe.windowBottom)
+    }
     fun toggle(button: View) {
         if (visible) { dismiss(); return }
-        val shield = FrameLayout(a)
+        val shield = object : FrameLayout(a) {
+            override fun onMeasure(w: Int, h: Int) {
+                getChildAt(0)?.layoutParams?.width =
+                    minOf(Ui.px(a, 268), (MeasureSpec.getSize(w) - paddingLeft - paddingRight).coerceAtLeast(1))
+                super.onMeasure(w, h)
+            }
+        }
         closing = false
         layer = shield
+        insets(apps.safe)
+        shield.clipChildren = false
+        shield.clipToPadding = false
         apps.track(shield)
         val panel = GlassPane(a, GlassStyle.PANEL, apps.behind)
         panel.isClickable = true
@@ -103,11 +116,7 @@ internal class ControlCenter(private val a: DesktopActivity, private val apps: A
         button.getLocationInWindow(origin)
         val xy = IntArray(2)
         root.getLocationInWindow(xy)
-        shield.addView(panel, FrameLayout.LayoutParams(minOf(root.width - gap, panel.px(268)), -2, Gravity.END).apply {
-            topMargin = panel.px(Dim.MENU_BAR + 4)
-            rightMargin = gap/2
-            bottomMargin = gap/2
-        })
+        shield.addView(panel, FrameLayout.LayoutParams(-2, -2, Gravity.END))
         shield.isFocusableInTouchMode = true
         shield.contentDescription = t("Đóng", "Close")
         shield.setOnClickListener { dismiss() }

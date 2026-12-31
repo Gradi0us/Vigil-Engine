@@ -7,12 +7,52 @@ internal fun dockScale(distance: Float, zoom: Float): Float {
     return 1f + zoom * k * k * (3f - 2f*k)
 }
 
-internal fun hideDock(revealed: Boolean, vigilFront: Boolean, overlap: Boolean, autoHide: Boolean) =
-    !revealed && (vigilFront || overlap || autoHide)
+internal fun hideDock(revealed: Boolean, maximized: Boolean, overlap: Boolean, autoHide: Boolean) =
+    !revealed && (maximized || overlap || autoHide)
 
 internal fun Box.touches(left: Float, top: Float, right: Float, bottom: Float) =
     w > 0 && h > 0 && left < right && top < bottom &&
-        left <= this.right && right >= x && top <= this.bottom && bottom >= y
+        left < this.right && right > x && top < this.bottom && bottom > y
+
+internal data class DesktopWindow(val bounds: Box, val maximized: Boolean)
+
+internal fun hideDock(revealed: Boolean, dock: Box, windows: List<DesktopWindow>, autoHide: Boolean) =
+    hideDock(revealed, windows.any { it.maximized }, windows.any {
+        val b = it.bounds
+        dock.touches(b.x, b.y, b.right, b.bottom)
+    }, autoHide)
+
+/** Diện tích hợp các phần giao, không đếm hai lần nơi các cửa sổ chồng nhau. */
+internal fun Box.coveredBy(windows: List<DesktopWindow>): Boolean {
+    if (w <= 0 || h <= 0 || windows.isEmpty()) return false
+    val threshold = w * h / 4
+    val cuts = mutableListOf<Box>()
+    for (window in windows) {
+        val b = window.bounds
+        val l = maxOf(x, b.x)
+        val t = maxOf(y, b.y)
+        val width = minOf(right, b.right) - l
+        val height = minOf(bottom, b.bottom) - t
+        if (width <= 0 || height <= 0) continue
+        if (width * height >= threshold) return true
+        cuts.add(Box(l, t, width, height))
+    }
+    if (cuts.size < 2) return false
+    cuts.sortBy { it.y }
+    val edges = cuts.flatMap { listOf(it.x, it.right) }.distinct().sorted()
+    var area = 0f
+    for (i in 1 until edges.size) {
+        val start = edges[i - 1]
+        var end = y
+        for (cut in cuts) {
+            if (cut.x > start || cut.right <= start || cut.bottom <= end) continue
+            area += (edges[i] - start) * (cut.bottom - maxOf(end, cut.y))
+            if (area >= threshold) return true
+            end = cut.bottom
+        }
+    }
+    return false
+}
 
 /** Trượt qua rồi quay lại cũng không còn là một lần chạm. */
 internal class DockTap(private val slop: Int) {

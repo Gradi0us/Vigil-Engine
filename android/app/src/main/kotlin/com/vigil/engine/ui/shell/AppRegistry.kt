@@ -34,8 +34,12 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
     private val launcher = AppsApp(a)
     private val settings = settingsApp(null)
     val own = listOf(launcher, files, library, settings)
+    var safe = SafeArea.calculate(a.resources.displayMetrics.density)
+        private set
     val bar = MenuBar(a, this)
     private val control = ControlCenter(a, this)
+    private var notice: Notice? = null
+    private val dismissNotice = Runnable { notice?.dismiss() }
     private val host by lazy {
         @Suppress("DEPRECATION")
         a.packageManager.queryIntentActivities(Intent("com.vigil.engine.HOST").setPackage(a.packageName), 0)
@@ -50,12 +54,69 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
 
     init {
         root.clipChildren = false
+        root.clipToPadding = false
+        windows.clipChildren = false
+        windows.clipToPadding = false
         root.addView(windows, -1, -1)
         root.addView(bar, -1, Ui.px(a, Dim.MENU_BAR_HIT))
         root.addView(dock, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         root.addView(dock.grip, FrameLayout.LayoutParams(Ui.px(a, 88), Ui.px(a, Dim.HIT),
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         wm.onChange = ::changed
+        wm.onPlacement = ::placementChanged
+        a.screen.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if (l != ol || t != ot || r != or || b != ob) guests.screenChanged()
+        }
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> positionNotice() }
+        insets(safe)
+    }
+
+    fun insets(value: SafeArea) {
+        safe = value
+        bar.insets(value)
+        dock.insets(value)
+        control.insets(value)
+        dockSizeChanged()
+        positionNotice()
+        guests.insets(value)
+    }
+
+    fun dockSizeChanged() {
+        wm.insets(safe, dock.glassHeight)
+        a.paper.insets(safe, if (dock.hidden) 0 else dock.glassHeight)
+    }
+
+    fun placementChanged() {
+        val visible = wm.visibleWindows() + guests.settled
+        dock.windowsChanged(visible)
+        a.paper.windowsChanged(visible)
+    }
+
+    fun notifyUser(message: String) {
+        root.removeCallbacks(dismissNotice)
+        notice?.let { root.removeView(it) }
+        val view = Notice(a, front?.name ?: "Vigil", message, behind)
+        notice = view
+        view.onDismiss = { if (notice === view) notice = null }
+        view.show(root)
+        positionNotice()
+        val manager = a.getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+        val flags = android.view.accessibility.AccessibilityManager.FLAG_CONTENT_TEXT or
+            android.view.accessibility.AccessibilityManager.FLAG_CONTENT_CONTROLS
+        root.postDelayed(dismissNotice, manager.getRecommendedTimeoutMillis(4000, flags).toLong())
+    }
+
+    private fun positionNotice() {
+        val view = notice ?: return
+        val lp = view.layoutParams as FrameLayout.LayoutParams
+        val w = minOf(Ui.px(a, Dim.SIDEBAR * 1.7f), root.width - safe.windowLeft - safe.windowRight)
+        if (w <= 0 || lp.width == w && lp.marginEnd == safe.windowRight && lp.topMargin == safe.windowTop &&
+            lp.bottomMargin == safe.windowBottom) return
+        lp.width = w
+        lp.topMargin = safe.windowTop
+        lp.marginEnd = safe.windowRight
+        lp.bottomMargin = safe.windowBottom
+        view.layoutParams = lp
     }
 
     fun start(fresh: Boolean) {
@@ -77,7 +138,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         place.page = active?.id.orEmpty()
         place.detail = (active as? DesktopApp)?.detail.orEmpty()
         if (active is DesktopApp) active.capture()?.let { place.mark = it }
-        else if (active == null) a.paper.remember()
+        else if (active == null) place.mark = null
     }
     fun open(id: String) {
         if (dock.pinned) dock.unpin()
@@ -200,6 +261,7 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
         if (!running) return
         wm.list.filterIsInstance<DesktopApp>().forEach { if (it.alive) it.side.active = it === front }
         bar.refresh()
+        placementChanged()
         dock.refresh()
         a.paper.peek()
     }
@@ -237,6 +299,9 @@ internal class AppRegistry(val a: DesktopActivity, val root: FrameLayout) :
     }
     fun pause() {
         running = false
+        root.removeCallbacks(dismissNotice)
+        notice?.let { root.removeView(it) }
+        notice = null
         prefs.unregisterOnSharedPreferenceChangeListener(this)
         (overlay.menu as? MenuPopup)?.dismiss()
         bar.pause()

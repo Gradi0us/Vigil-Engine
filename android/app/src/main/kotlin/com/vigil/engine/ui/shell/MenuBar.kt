@@ -42,20 +42,24 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
     }
 
     init {
-        // Cắt phần viền kính ra ngoài thanh, kể cả khi đổi mật độ màn hình.
+        clipChildren = false
+        clipToPadding = false
         val bleed = px(2)
-        val strip = FrameLayout(a)
+        val strip = FrameLayout(a).apply { clipChildren = false; clipToPadding = false }
         strip.addView(GlassPane(a, GlassStyle.MENU_BAR, apps.behind), LayoutParams(-1, -1).apply {
             setMargins(-bleed, -bleed, -bleed, -bleed)
         })
         addView(strip, -1, px(Dim.MENU_BAR))
-        safeMargin(0)
+        rail.setPadding(px(10), 0, px(10), 0)
         addView(rail, -1, -1)
         rebuild()
     }
-    fun safeMargin(inset: Int) {
-        val pad = maxOf(px(8), inset)
-        rail.setPadding(pad, 0, pad, 0)
+    fun insets(safe: SafeArea) {
+        rail.setPadding(safe.barLeft, 0, safe.barRight, 0)
+        val lp = layoutParams as LayoutParams
+        lp.topMargin = safe.barTop
+        layoutParams = lp
+        refresh()
     }
     private inner class Status(private val icon: Icon) : View(a) {
         val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -81,7 +85,7 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
         gravity = Gravity.CENTER
         setSingleLine()
         ellipsize = android.text.TextUtils.TruncateAt.END
-        setPadding(px(10), 0, px(10), px(Dim.MENU_BAR_HIT - Dim.MENU_BAR))
+        setPadding(px(Dim.HIT / 4), 0, px(Dim.HIT / 4), px(Dim.MENU_BAR_HIT - Dim.MENU_BAR))
     }
     private fun menu(button: View, name: String, rows: () -> List<MenuItem>) {
         buttons.add(button)
@@ -129,7 +133,7 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
         if (title.text.toString() != name) title.text = name
         title.contentDescription = name
         val cover = apps.front == null && !apps.dock.pinned && guests.wins.any {
-            !it.small && guests.area(it).top < px(Dim.MENU_BAR) && it.r - it.l > a.wide / 2
+            !it.small && guests.area(it).top < apps.safe.barTop + px(Dim.MENU_BAR) && it.r - it.l > a.wide / 2
         }
         visibility = if (cover) INVISIBLE else VISIBLE
     }
@@ -197,6 +201,7 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
             }
             view -> {
                 add(MenuItem(t("Làm mới", "Refresh"), Icon.RESTART) { a.shelf.reload() })
+                add(MenuItem(t("Tiện ích", "Widgets"), children = a.paper.widgetItems()))
                 val hide = Ui.dockHide(a)
                 add(MenuItem(t("Tự ẩn Dock", "Hide Dock automatically"), checked = hide) {
                     Store.prefs(a).edit().putBoolean(Ui.DOCK_HIDE, !hide).apply()
@@ -263,7 +268,6 @@ internal class MenuBar(private val a: DesktopActivity, private val apps: AppRegi
         fun day(pattern: String) = SimpleDateFormat(android.text.format.DateFormat.getBestDateTimePattern(locale, pattern), locale).format(now)
         val time = android.text.format.DateFormat.getTimeFormat(a).format(now)
         clock.text = if (resources.configuration.screenWidthDp < 710) time else day("EEEdMMM") + " " + time
-        a.paper.tick(time, day("EEEEdMMMM"))
         val pct = a.getSystemService(BatteryManager::class.java).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
         battery.visibility = if (pct in 0..100) VISIBLE else GONE
         battery.level = pct / 100f

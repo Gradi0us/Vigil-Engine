@@ -72,13 +72,12 @@ internal fun WindowFrame.snapshot(limit: Int): Bitmap? {
 }
 
 internal class Overview(
-    c: Context, cards: List<GuestCard>, private val finish: (Overview) -> Unit
+    c: Context, cards: List<GuestCard>, private val bounds: () -> Box,
+    private val finish: (Overview) -> Unit
 ) : FrameLayout(c) {
     private val col = Ui.colors(c)
     private val gap = Ui.dp(c, Dim.LIGHT_GAP)
     private val caption = Ui.dp(c, Type.SECTION + Dim.LIGHT_GAP)
-    private val top = Ui.dp(c, Dim.MENU_BAR)
-    private val dock = Ui.dp(c, Dim.DOCK_CELL * Ui.dockSize(c) + Dim.ROW_PAD)
     private val hit = Ui.dp(c, Dim.HIT)
     private val slop = ViewConfiguration.get(c).scaledTouchSlop
     private val calm = Ui.calm(c)
@@ -108,13 +107,13 @@ internal class Overview(
     }
 
     override fun dispatchDraw(canvas: Canvas) {
-        canvas.drawRect(0f, top, width.toFloat(), height.toFloat(), fade)
+        canvas.drawRect(0f, bounds().y, width.toFloat(), height.toFloat(), fade)
         super.dispatchDraw(canvas)
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         val first = !::grid.isInitialized
-        val area = Box(gap, top, max(1f, width - 2 * gap), max(hit, height - top - dock))
+        val area = bounds()
         capacity = max(1, (area.w / (hit * 3)).toInt()) * max(1, (area.h / (hit * 2)).toInt())
         page = selected / capacity
         val start = page * capacity

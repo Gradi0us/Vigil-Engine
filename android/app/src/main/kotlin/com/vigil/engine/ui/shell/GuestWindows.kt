@@ -10,6 +10,10 @@ import com.vigil.engine.Look.t
 import android.view.MotionEvent
 import com.vigil.engine.ui.motion.Genie
 import kotlin.concurrent.thread
+import kotlin.math.ceil
+import kotlin.math.floor
+import com.vigil.engine.ui.theme.Dim
+import com.vigil.engine.ui.theme.Ui
 
 internal data class Win(val h: Int, val pid: Int, val state: Int, val l: Int, val t: Int,
                         val r: Int, val b: Int, val title: String) {
@@ -17,6 +21,14 @@ internal data class Win(val h: Int, val pid: Int, val state: Int, val l: Int, va
     val small get() = state and 2 != 0
     val full get() = state and 4 != 0
     val id get() = "w:$h"
+
+    fun initialBounds(area: Box, wide: Int, high: Int): Box? {
+        if (small || full || l <= 0 && t <= 0 && r >= wide && b >= high) return null
+        if (r <= l || b <= t || area.w <= 0 || area.h <= 0) return null
+        val original = Box(l.toFloat(), t.toFloat(), (r - l).toFloat(), (b - t).toFloat())
+        if (state and 8 == 0 && (original.w > area.w || original.h > area.h)) return null
+        return WindowLayout(area, 0f, 0f).fit(original.copy()).takeUnless { it == original }
+    }
     companion object {
         fun parse(line: String): Win? {
             val f = line.split('\t', limit = 8)
@@ -45,6 +57,31 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
     private val previews = mutableMapOf<Int, Bitmap>()
     var wins = emptyList<Win>()
         private set
+    var settled = emptyList<DesktopWindow>()
+        private set
+    private val settle = Runnable { screenChanged() }
+
+    fun screenChanged() {
+        layer.removeCallbacks(settle)
+        settled = wins.filterNot { it.small }.map {
+            val r = area(it)
+            DesktopWindow(Box(r.left, r.top, r.width(), r.height()), it.full)
+        }
+        a.apps.placementChanged()
+        a.paper.guestBounds(wins.filterNot { it.small }.map(::area))
+    }
+
+    fun insets(safe: SafeArea) {
+        // Windows phóng to dùng hết SurfaceView. Giữ tỉ lệ và ánh xạ chạm của ScreenView.
+        val lp = screen.layoutParams as FrameLayout.LayoutParams
+        val full = wins.any { it.full && !it.small }
+        val side = if (full) maxOf(safe.windowLeft, safe.windowRight) else 0
+        val bottom = if (full) safe.windowBottom else 0
+        if (lp.leftMargin == side && lp.bottomMargin == bottom) return
+        lp.setMargins(side, bottom, side, bottom)
+        screen.layoutParams = lp
+    }
+
     val front get() = wins.firstOrNull { it.active }
     val idle get() = pending == null && starting == 0 && waiting.isEmpty()
     val launching get() = waiting.keys.mapNotNull(owners::get)
@@ -118,11 +155,29 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
     fun resume() {
         synchronized(monitor) { watching = true; monitor.notifyAll() }
         if (!a.open) return
+        screenChanged()
         val turn = watchTurn
         worker.execute {
             val rows = windowRows()
             a.runOnUiThread { if (watching && turn == watchTurn && !dead) show(rows) }
         }
+    }
+
+    private fun place(w: Win, target: Box) {
+        Engine.deskDo(w.h, PLACE, ceil(target.x).toInt(), ceil(target.y).toInt(),
+            floor(target.right).toInt(), floor(target.bottom).toInt())
+    }
+
+    private fun available(dock: Boolean): Box {
+        val safe = a.apps.safe
+        val box = if (dock) safe.initialBounds(layer.width, layer.height, a.apps.dock.glassHeight,
+            Ui.px(a, Dim.LIGHT_GAP)) else safe.windowBounds(layer.width, layer.height)
+        val k = wide.toFloat() / maxOf(1, screen.width)
+        val q = high.toFloat() / maxOf(1, screen.height)
+        val left = ceil((box.x - screen.left) * k).coerceAtLeast(0f)
+        val top = ceil((box.y - screen.top) * q).coerceAtLeast(0f)
+        return Box(left, top, floor((box.right - screen.left) * k).coerceAtMost(wide.toFloat()) - left,
+            floor((box.bottom - screen.top) * q).coerceAtMost(high.toFloat()) - top)
     }
 
     private fun show(next: List<Win>) {
@@ -134,16 +189,26 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
             old.h == w.h && old.pid == w.pid && old.state == w.state && old.title == w.title
         }
         val launched = next.any { !it.small && it.pid in waiting && it.active }
-        for (w in next) if (!w.small && w.r > w.l) free(w.pid)
+        for (w in next) if (!w.small && w.r > w.l && w.pid in waiting) {
+            // Chỉ đặt lúc mở. Không giành lại vị trí sau khi người dùng tự kéo.
+            w.initialBounds(available(true), wide, high)?.let { place(w, it) }
+            free(w.pid)
+        }
         wins = next
+        insets(a.apps.safe)
         val active = front
         if (movedOnly && !launched && before.isNotEmpty()) {
             if (active != null && a.apps.front == null && active != previous) a.apps.guestFront(area(active))
-            a.apps.dock.checkOverlap()
+            if (before != next) {
+                a.paper.guestBounds(next.filterNot { it.small }.map(::area))
+                layer.removeCallbacks(settle)
+                layer.postDelayed(settle, 150)
+            }
             a.apps.bar.refresh()
             a.paper.peek()
             return
         }
+        screenChanged()
         if (launched) a.apps.dock.unpin()
         if (active != null && (launched || previous?.h != active.h || previous.pid != active.pid ||
             a.apps.front == null && active != previous)) a.apps.guestFront(area(active))
@@ -157,11 +222,6 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
         for (w in next) if (w.small && previews[w.h] == null) look(w)?.let { previews[w.h] = it }
         a.paper.setGuests(next.any { !it.small })
         a.apps.changed()
-    }
-    fun touches(w: Win, dock: Box): Boolean {
-        val k = screen.width.toFloat() / wide
-        val q = screen.height.toFloat() / high
-        return dock.touches(screen.left + w.l*k, screen.top + w.t*q, screen.left + w.r*k, screen.top + w.b*q)
     }
     fun area(w: Win): RectF {
         val k = screen.width.toFloat() / wide
@@ -217,7 +277,8 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
         MenuItem(t("Buộc thoát", "Force quit")) { force(w) }
     )
     private fun half(w: Win, left: Boolean) {
-        Engine.deskDo(w.h, PLACE, if (left) 0 else wide / 2, 0, if (left) wide / 2 else wide, high)
+        val layout = WindowLayout(available(false), 0f, 0f)
+        place(w, layout.target(if (left) Snap.LEFT else Snap.RIGHT, Box()))
         raise(w)
     }
     fun touch(e: MotionEvent): Boolean {
@@ -236,6 +297,7 @@ internal class GuestWindows(private val a: DesktopActivity, box: FrameLayout) {
         finally { e.offsetLocation(screen.left.toFloat(), screen.top.toFloat()) }
     }
     fun pause() {
+        layer.removeCallbacks(settle)
         watching = false
         watchTurn++
     }

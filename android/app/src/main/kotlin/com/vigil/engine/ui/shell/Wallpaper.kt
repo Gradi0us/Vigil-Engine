@@ -2,13 +2,15 @@ package com.vigil.engine.ui.shell
 
 import com.vigil.engine.*
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.RectF
+import android.view.MotionEvent
+import android.view.ViewGroup
 import android.view.Gravity
 import android.view.View
 import android.widget.*
 import com.vigil.engine.ui.glass.*
-import com.vigil.engine.ui.kit.*
 import com.vigil.engine.ui.theme.*
-import com.vigil.engine.ui.apps.*
 import android.view.PixelCopy
 import android.os.Handler
 import android.os.Looper
@@ -21,112 +23,113 @@ internal class Wallpaper(private val a: DesktopActivity, private val root: Frame
     private val high get() = a.high
     private val scene get() = a.scene
     private val wall = WallView(a)
-    private val layer = FrameLayout(a)
-    private val clock = label(a, Type.TITLE * 2, 500)
-    private val date = label(a, Type.BODY, 600)
-    private val stats = UsageRings(a)
-    private val icons = GridView(a)
-    private val widgets = ArrayList<View>(2)
+    private var guestRects = emptyList<RectF>()
+    private val layer = object : FrameLayout(a) {
+        // SurfaceView nằm dưới lớp nền. Chừa phần của Windows cả khi kéo, kể cả ô chưa mờ.
+        override fun drawChild(canvas: Canvas, child: View, drawingTime: Long): Boolean {
+            if (guestRects.isEmpty()) return super.drawChild(canvas, child, drawingTime)
+            val save = canvas.save()
+            if (child === wall) canvas.clipOutRect(screen.left, screen.top, screen.right, screen.bottom)
+            else for (rect in guestRects) canvas.clipOutRect(rect)
+            val result = super.drawChild(canvas, child, drawingTime)
+            canvas.restoreToCount(save)
+            return result
+        }
+
+        override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN && guestRects.any { it.contains(e.x, e.y) }) return false
+            return super.dispatchTouchEvent(e)
+        }
+    }
+    private val icons = DesktopIcons(a)
     private val bitmap = BitmapBackdrop(root)
+    private val widgets = WidgetShelf(a, bitmap, icons)
+    private var windows = emptyList<DesktopWindow>()
+    private val faded = java.util.WeakHashMap<View, Boolean>()
+    private val updateCoverage = Runnable {
+        cover(widgets.view)
+        cover(icons)
+    }
     val behind = StackBackdrop(bitmap)
     private var paperOf: Bitmap? = null
     private var guests = false
     private var pending: Core.Job? = null
     private fun dp(n: Number) = Ui.px(a, n)
     init {
+        layer.clipChildren = false
+        layer.clipToPadding = false
         root.addView(layer, -1, -1)
         layer.addView(wall, -1, -1)
-        val info = LinearLayout(a).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            for (line in arrayOf(date, clock)) {
-                line.maxLines = 1
-                line.ellipsize = android.text.TextUtils.TruncateAt.END
-                line.setAutoSizeTextTypeUniformWithConfiguration(minOf(dp(Type.NOTE), line.textSize.toInt() - 1), line.textSize.toInt(), 1,
-                    android.util.TypedValue.COMPLEX_UNIT_PX)
-                addView(line, -1, if (line === date) dp(22) else dp(52))
-                line.gravity = Gravity.CENTER_VERTICAL
-            }
-        }
-        fun widget(top: Int, height: Int, child: View) {
-            val pane = GlassPane(a, GlassStyle.PANEL, bitmap)
-            widgets.add(pane)
-            val pad = dp(16)
-            pane.addView(child, LayoutParams(-1, -1).apply { setMargins(pad, pad, pad, pad) })
-            layer.addView(pane, LayoutParams(dp(220), dp(height)).apply {
-                leftMargin = dp(28)
-                topMargin = dp(top)
-            })
-        }
-        widget(52, 106, info)
-        widget(170, 92, stats)
-        icons.apply {
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
-            verticalSpacing = dp(4)
-            setPadding(0, dp(44), dp(16), dp(70))
-            addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
-                if (r-l != or-ol || b-t != ob-ot) refresh()
-            }
-            selector = android.graphics.drawable.ColorDrawable()
-        }
-        layer.addView(icons, LayoutParams(dp(496), -1, Gravity.END))
+        widgets.view.onSafeArea = { a.apps.insets(it) }
+        widgets.view.clipToPadding = false
+        layer.addView(widgets.view, -1, -1)
+        widgets.view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> scheduleCoverage() }
+        icons.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> scheduleCoverage() }
+        layer.addView(icons, LayoutParams(-2, -1, Gravity.RIGHT))
     }
-    fun insets(left: Int, right: Int) {
-        for (view in widgets) {
-            val lp = view.layoutParams as LayoutParams
-            val x = maxOf(dp(28), left + dp(8))
-            if (lp.leftMargin != x) { lp.leftMargin = x; view.requestLayout() }
-        }
-        val space = maxOf(dp(16), right + dp(8))
-        if (icons.paddingRight != space) {
-            icons.setPadding(0, dp(44), space, dp(70))
-            if (icons.width > 0) refresh()
+
+    fun insets(safe: SafeArea, dock: Int) {
+        widgets.dockHeight = dock
+        val lp = icons.layoutParams as LayoutParams
+        val right = safe.iconRight(dp(Dim.HIT / 4))
+        val bottom = maxOf(safe.windowBottom, safe.dockBottom + dock + dp(Dim.LIGHT_GAP))
+        if (lp.leftMargin == safe.left && lp.rightMargin == right &&
+            lp.topMargin == safe.windowTop && lp.bottomMargin == bottom) return
+        lp.setMargins(safe.left, safe.windowTop, right, bottom)
+        icons.layoutParams = lp
+    }
+
+    fun widgetItems() = widgets.view.items()
+
+    fun guestBounds(rects: List<RectF>) {
+        if (guestRects == rects) return
+        guestRects = rects
+        layer.invalidate()
+    }
+
+    fun windowsChanged(value: List<DesktopWindow>) {
+        if (windows == value) return
+        windows = value
+        scheduleCoverage()
+    }
+
+    private fun scheduleCoverage() {
+        layer.removeCallbacks(updateCoverage)
+        layer.post(updateCoverage)
+    }
+
+    private fun cover(group: ViewGroup) {
+        for (i in 0 until group.childCount) {
+            val tile = group.getChildAt(i)
+            if (tile.visibility == View.GONE) continue
+            val box = Box((group.left + tile.left).toFloat(), (group.top + tile.top).toFloat(),
+                tile.width.toFloat(), tile.height.toFloat())
+            val hide = box.coveredBy(windows)
+            // ProgramTiles có thể gắn lại các bộ nghe trên ô đang bị che.
+            if (hide == faded.containsKey(tile) && tile.isFocusable != hide) continue
+            tile.isEnabled = !hide
+            tile.isFocusable = !hide
+            tile.isClickable = !hide
+            tile.isLongClickable = !hide
+            if (hide == faded.containsKey(tile)) continue
+            if (hide) faded[tile] = true else faded.remove(tile)
+            tile.importantForAccessibility = if (hide) View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+            tile.animate().cancel()
+            tile.animate().alpha(if (hide) 0f else 1f).setDuration(150).start()
         }
     }
-    fun tick(time: String, day: String) {
-        clock.text = time
-        date.text = day
-        stats.read()
-    }
+
     fun refresh() {
-        clock.setTextColor(Ui.colors(a).text)
-        date.setTextColor(Ui.colors(a).text)
-        stats.theme()
-        val data = a.shelf.programs.take(15)
-        val mark = iconMark()
-        val columns = ((icons.width - icons.paddingRight) / dp(112)).coerceIn(1, 4)
-        val rows = ((icons.height - icons.paddingTop - icons.paddingBottom) / dp(86)).coerceAtLeast(1)
-        val paths = desktopOrder(data.size, columns, rows)
-        val tiles = ProgramTiles(a, data, false, true)
-        icons.numColumns = columns
-        icons.adapter = object : BaseAdapter() {
-            override fun getCount() = paths.size
-            override fun getItem(position: Int) = data.getOrNull(paths[position])
-            override fun getItemId(position: Int) = paths[position].toLong()
-            override fun areAllItemsEnabled() = false
-            override fun isEnabled(position: Int) = paths[position] < data.size
-            override fun getView(position: Int, old: View?, parent: android.view.ViewGroup): View {
-                if (!isEnabled(position)) return Space(a).apply { minimumHeight = dp(82) }
-                return tiles.getView(paths[position], old, parent).apply { layoutDirection = View.LAYOUT_DIRECTION_LTR }
-            }
-        }
-        val place = a.shelf.place
-        (mark ?: place.mark?.takeIf { place.page.isEmpty() })?.restore(icons, paths.map { data.getOrNull(it)?.exe?.path.orEmpty() }, place.selected)
+        icons.refresh()
+        widgets.refresh()
+        scheduleCoverage()
     }
-    private fun iconMark(): ScrollMark? {
-        val last = icons.firstVisiblePosition + icons.numColumns - 1
-        if (last !in 0 until icons.count) return null
-        return ScrollMark.capture(icons, (icons.getItemAtPosition(last) as? Program)?.exe?.path)
-    }
-    fun remember() { a.shelf.place.mark = iconMark() }
+
     fun setGuests(any: Boolean) {
         if (any != guests) {
             guests = any
-            layer.animate().cancel()
-            layer.visibility = View.VISIBLE
-            layer.animate().alpha(if (any) 0f else 1f).setDuration(150).withEndAction {
-                if (guests) layer.visibility = View.INVISIBLE
-            }
+            layer.invalidate()
             if (!any) {
                 bitmap.update(paperOf)
                 paperOf?.let { b -> paperSoft?.let { scene.set(b, it) } }
@@ -200,10 +203,8 @@ internal class Wallpaper(private val a: DesktopActivity, private val root: Frame
     }
     fun quiet() { paperVersion++; pending = null }
     fun release() {
-        layer.animate().cancel()
-        layer.alpha = if (guests) 0f else 1f
-        layer.visibility = if (guests) View.INVISIBLE else View.VISIBLE
-        icons.adapter = null
+        layer.removeCallbacks(updateCoverage)
+        icons.removeAllViews()
         wall.picture = null
         bitmap.update(null)
         paperOf = null

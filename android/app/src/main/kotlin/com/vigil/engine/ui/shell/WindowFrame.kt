@@ -53,6 +53,11 @@ internal class WindowFrame(
     private val destination = Box()
     private val normal = Box()
     private var snapped = Snap.NONE
+    // Bản chụp riêng để Dock và nền không đọc tọa độ đang kéo hoặc đang chạy lò xo.
+    var committed = DesktopWindow(Box(), false)
+        private set
+    private var placedByUser = false
+    val placement get() = if (snapped == Snap.NONE) resting else normal
     private val zoom = Motion(this, Springs.ZOOM) { interpolate(it) }
     private val opening = Motion(this, Springs.WINDOW_OPEN) { interpolate(it) }
     private val closing = Motion(this, Springs.WINDOW_CLOSE) { interpolate(it) }
@@ -75,6 +80,8 @@ internal class WindowFrame(
     init {
         pivotX = 0f
         pivotY = 0f
+        clipChildren = false
+        clipToPadding = false
         clipToOutline = true
         outlineAmbientShadowColor = col.scrim
         outlineSpotShadowColor = col.scrim
@@ -125,14 +132,17 @@ internal class WindowFrame(
             requestLayout()
         }
         display()
-        if (persist) save(pose)
+        committed = DesktopWindow(pose.copy(), snapped == Snap.FULL)
+        if (persist) save(placement)
     }
 
     fun refit(layout: WindowLayout) {
         dragging = false
         limits = layout
-        limits.fit(normal)
-        commit(limits.target(snapped, resting), false)
+        val normalLimits = if (placedByUser) limits else WindowLayout(limits.initialArea, 0f, 0f)
+        normalLimits.fit(limits.fit(normal))
+        val box = if (snapped == Snap.NONE) normalLimits.fit(resting.copy()) else limits.target(snapped, Box())
+        commit(box, false)
     }
 
     fun animateFrom(box: Box, to: Box = pose) {
@@ -224,6 +234,7 @@ internal class WindowFrame(
                 val dy = ry - downY
                 if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
                     moved = true
+                    placedByUser = true
                     if (!resize && snapped != Snap.NONE) {
                         val left = start.x + initialX * (1 - normal.w / start.w)
                         pose.set(left, start.y, normal.w, normal.h)
