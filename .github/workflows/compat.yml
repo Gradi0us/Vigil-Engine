@@ -4,7 +4,7 @@ name: compat
 on:
   push:
     branches: [dev]
-    paths: ['engine/**', 'core/**', 'tests/compat/**', '.github/workflows/compat.yml']
+    paths: ['engine/**', 'core/**', 'tests/compat/**', 'tools/wine-mono/**', '.github/workflows/compat.yml', '.github/workflows/wine-mono.yml']
   workflow_dispatch:
 concurrency:
   group: compat-${{ github.ref }}
@@ -50,8 +50,13 @@ jobs:
           echo '-----BEGIN ORACLE-----'; base64 -w 200 out/win11.tar.xz; echo '-----END ORACLE-----'
         shell: bash
 
+  # Bộ chạy .NET: có sẵn trong cache thì xong trong một phút
+  mono:
+    uses: ./.github/workflows/wine-mono.yml
+
   vigil:
-    needs: windows11
+    needs: [windows11, mono]
+    if: ${{ !cancelled() && needs.windows11.result == 'success' }} # dựng .NET hỏng thì vẫn đo phần còn lại
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:
@@ -62,6 +67,16 @@ jobs:
         with: { name: probes, path: out/probes }
       - uses: actions/download-artifact@v4
         with: { name: win11, path: out/win11 }
+      - uses: actions/download-artifact@v4
+        if: needs.mono.result == 'success'
+        with: { name: wine-mono, path: out/wine-mono }
+      - name: Giải nén bộ chạy .NET
+        run: |
+          if [ -f out/wine-mono/wine-mono.tar.xz ]; then
+            mkdir -p out/mono && tar -C out/mono -xJf out/wine-mono/wine-mono.tar.xz
+          else
+            echo "::warning::Không có Wine Mono: điểm lần này thiếu phần .NET"
+          fi
       - name: Trình vẽ Vulkan bằng CPU (lavapipe)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers libvulkan1 > /dev/null
       - name: Dịch engine (nhánh này và main)
@@ -73,7 +88,9 @@ jobs:
       - name: Chạy bộ dò trên main
         run: bash tests/compat/run.sh out/build-main/vigil-run out/probes out/win11 out/vigil-main 60
       - name: Chạy bộ dò trên nhánh này
-        run: bash tests/compat/run.sh out/build-head/vigil-run out/probes out/win11 out/vigil-head 60
+        run: |
+          if [ -d out/mono ]; then export VIGIL_MONO=$PWD/out/mono; fi
+          bash tests/compat/run.sh out/build-head/vigil-run out/probes out/win11 out/vigil-head 60
       - name: Chấm điểm
         run: |
           for b in main head; do

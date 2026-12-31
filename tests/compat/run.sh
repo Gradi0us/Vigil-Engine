@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Chạy mọi bộ dò trên Vigil Engine, cùng danh sách mục với đáp án Windows.
 #   bash tests/compat/run.sh <vigil-run> <thư mục probes> <thư mục đáp án> <thư mục ra> [giây mỗi mục]
+# Đặt VIGIL_MONO=<thư mục Wine Mono đã giải nén> để chạy cả bộ dò .NET (tools/wine-mono/dung.sh).
 # Đặt RUNNER để chạy qua qemu: RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu"
 R=$(realpath "$1"); P=$(realpath "$2"); W=$(realpath "$3"); mkdir -p "$4"; O=$(realpath "$4"); T=${5:-90}
 JOBS=${JOBS:-$(nproc)}
