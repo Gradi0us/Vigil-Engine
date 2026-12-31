@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name="com.vigil.engine.ui.GlassLab"
+            android:exported="true"
+            android:hardwareAccelerated="true"
+            android:screenOrientation="sensorLandscape" />
+    </application>
+</manifest>
