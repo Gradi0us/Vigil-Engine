@@ -701,8 +701,6 @@ F(RevokeDragDrop) {
     com_release(hit->target); free(hit); return S_OK;
 }
 F(DoDragDrop) { if (P(u32, 3)) *P(u32, 3) = 0; return 0x00040101u; } // DRAGDROP_S_CANCEL
-F(OleFlushClipboard) { return S_OK; }
-F(OleSetClipboard) { return arg(c, 0) ? E_NOTIMPL : S_OK; }
 // IDataObject nhìn vào bộ nhớ tạm của user32: mọi dữ liệu trao bằng HGLOBAL, người gọi giữ bản sao
 typedef struct { u16 cf, pad[3]; u64 ptd; u32 aspect; i32 index; u32 tymed, pad2; } FormatEtc;
 typedef struct { u32 tymed, pad; u64 h, unk; } StgMedium;
@@ -718,13 +716,18 @@ static u32 cb_check(const FormatEtc *f) {
     if (f->index != -1 && f->index) return 0x80040068u; // DV_E_LINDEX
     if (f->aspect != 1) return 0x8004006Bu;             // DV_E_DVASPECT
     if (!u32fn("IsClipboardFormatAvailable", 1, (u64[]){ f->cf })) return 0x80040064u; // DV_E_FORMATETC
-    return f->tymed & 1 ? S_OK : 0x80040069u;           // DV_E_TYMED
+    return f->tymed & (f->cf == 2 ? 16 : 1) ? S_OK : 0x80040069u; // DV_E_TYMED
 }
 F(cb_get) {
     const FormatEtc *f = P(FormatEtc, 1); StgMedium *m = P(StgMedium, 2); if (!m) return E_INVALIDARG;
     memset(m, 0, sizeof *m);
     u32 e = cb_check(f); if (e) return e;
     if (!u32fn("OpenClipboard", 1, (u64[]){ 0 })) return 0x800401D0u; // CLIPBRD_E_CANT_OPEN
+    if (f->cf == 2) { // ảnh trao bằng HBITMAP, người gọi giữ bản sao
+        const u64 b = u32fn("GetClipboardData", 1, (u64[]){ 2 }), k = b ? u32fn("CopyImage", 5, (u64[]){ b, 0, 0, 0, 0 }) : 0; u32fn("CloseClipboard", 0, NULL);
+        if (!k) return b ? 0x80030008u : 0x80040064u;
+        m->tymed = 16; m->h = k; return S_OK;
+    }
     u64 h = u32fn("GetClipboardData", 1, (u64[]){ f->cf }), n = h ? hglobal_size(h) : ~0ull; void *from = n != ~0ull ? hglobal_ptr(h) : NULL;
     u64 copy = from ? k32("GlobalAlloc", 2, (u64[]){ 0x2002, n }) : 0;
     if (copy) memcpy(hglobal_ptr(copy), from, n);
@@ -738,7 +741,7 @@ F(cb_noadvise) { return 0x80040003u; }                  // OLE_E_ADVISENOTSUPPOR
 F(fe_qi) { return clip_query(c, 0x103); }
 F(fe_next) {
     ClipObj *o = P(ClipObj, 0); FormatEtc *f = P(FormatEtc, 2); u32 n = 0; if (!f || (U32(1) != 1 && !arg(c, 3))) return E_INVALIDARG;
-    for (; n < U32(1) && o->at < o->n; n++) f[n] = (FormatEtc){ .cf = o->fmt[o->at++], .aspect = 1, .index = -1, .tymed = 1 };
+    for (; n < U32(1) && o->at < o->n; n++) f[n] = (FormatEtc){ .cf = o->fmt[o->at], .aspect = 1, .index = -1, .tymed = o->fmt[o->at] == 2 ? 16 : 1 }, o->at++;
     if (arg(c, 3)) *P(u32, 3) = n;
     return n == U32(1) ? S_OK : S_FALSE;
 }
@@ -754,7 +757,7 @@ F(cb_enum) {
     *P(u64, 2) = 0; if (U32(1) != 1) return E_NOTIMPL;
     ClipObj *o = formats_new(64); if (!o) return E_OUTOFMEMORY;
     if (u32fn("OpenClipboard", 1, (u64[]){ 0 })) {
-        for (u64 f = 0; o->n < 64 && (f = (u32)u32fn("EnumClipboardFormats", 1, (u64[]){ f })); ) if (f != 2 && f != 3 && f != 9 && f != 14) o->fmt[o->n++] = (u16)f; // bỏ các dạng không nằm trong HGLOBAL
+        for (u64 f = 0; o->n < 64 && (f = (u32)u32fn("EnumClipboardFormats", 1, (u64[]){ f })); ) if (f != 3 && f != 9 && f != 14) o->fmt[o->n++] = (u16)f; // bỏ các dạng không nằm trong HGLOBAL
         u32fn("CloseClipboard", 0, NULL);
     }
     *P(void *, 2) = o; return S_OK;
@@ -767,7 +770,44 @@ F(OleGetClipboard) {
     o->vt = com_vtable("IDataObject", fn, 12); atomic_init(&o->ref, 1);
     *P(void *, 0) = o; return S_OK;
 }
-F(OleIsCurrentClipboard) { return S_FALSE; }
+// Đặt đối tượng dữ liệu: lấy hết các dạng ngay lúc này rồi trao cho bộ nhớ tạm của user32 (OLE thật hoãn tới khi có người dán, kết quả dán như nhau).
+MUTEX(clip_mu);
+static void *clip_obj; static u32 clip_seq;
+static void clip_keep(void *o, u32 seq) { LOCK(clip_mu); void *old = clip_obj; clip_obj = o; clip_seq = seq; UNLOCK(clip_mu); if (old) com_release(old); }
+static u64 clip_render(void *o, FormatEtc f) { // HGLOBAL hay HBITMAP thuộc về ta; 0 là không lấy được
+    const u32 want = f.cf == 2 ? 16 : f.cf == 14 ? 64 : 1; if (!(f.tymed & want)) return 0;
+    f.tymed = want; StgMedium m = { 0 }; if (com_call(o, 3, 2, (u64[]){ (u64)&f, (u64)&m }) || !m.h) return 0;
+    if (m.tymed == want && !m.unk) return m.h;
+    u64 k = 0; // bên cho giữ quyền sở hữu: chép
+    if (m.tymed == 1 && want == 1) { const u64 n = hglobal_size(m.h); void *from = n != ~0ull ? hglobal_ptr(m.h) : NULL; if (from && (k = k32("GlobalAlloc", 2, (u64[]){ 0x2002, n }))) memcpy(hglobal_ptr(k), from, n); }
+    else if (m.tymed == 16 && want == 16) k = u32fn("CopyImage", 5, (u64[]){ m.h, 0, 0, 0, 0 });
+    if (m.unk) com_release((void *)m.unk);
+    return k;
+}
+F(OleSetClipboard) {
+    void *o = P(void, 0), *e = NULL; if (wow_on && o) return E_NOTIMPL;
+    if (o && !ole_init) return CO_E_NOTINITIALIZED;
+    struct { u16 cf; u64 h; } got[64]; u32 n = 0;
+    if (o) {
+        const u32 r = com_call(o, 8, 2, (u64[]){ 1, (u64)&e }); if ((i32)r < 0 || !e) return (i32)r < 0 ? r : E_FAIL;
+        for (FormatEtc f; n < 64; ) {
+            u32 k = 0; memset(&f, 0, sizeof f); if (com_call(e, 3, 3, (u64[]){ 1, (u64)&f, (u64)&k })) break;
+            const u64 ptd = f.ptd; bool seen = f.aspect != 1; for (u32 i = 0; i < n; i++) seen |= got[i].cf == f.cf;
+            const u64 h = seen ? 0 : clip_render(o, f); if (ptd) proc_free((void *)ptd);
+            if (h) { got[n].cf = f.cf; got[n++].h = h; }
+        }
+        com_release(e);
+    }
+    if (!u32fn("OpenClipboard", 1, (u64[]){ 0 })) return 0x800401D0u; // CLIPBRD_E_CANT_OPEN
+    u32fn("EmptyClipboard", 0, NULL);
+    for (u32 i = 0; i < n; i++) u32fn("SetClipboardData", 2, (u64[]){ got[i].cf, got[i].h });
+    u32fn("CloseClipboard", 0, NULL);
+    if (o) com_addref(o);
+    clip_keep(o, (u32)u32fn("GetClipboardSequenceNumber", 0, NULL));
+    return S_OK;
+}
+F(OleFlushClipboard) { clip_keep(NULL, 0); return S_OK; } // dữ liệu đã nằm sẵn trong bộ nhớ tạm, chỉ còn việc nhả đối tượng
+F(OleIsCurrentClipboard) { const u32 now = (u32)u32fn("GetClipboardSequenceNumber", 0, NULL); LOCK(clip_mu); const bool mine = arg(c, 0) && clip_obj == P(void, 0) && clip_seq == now; UNLOCK(clip_mu); return mine ? S_OK : S_FALSE; }
 F(OleTranslateColor) { u32 v = U32(0); if (v >> 24 == 0x80) { u64 f = api_address("user32", "GetSysColor"), a = v & 0xff; v = f ? (u32)guest_call(c, f, 1, &a) : 0; } if (P(u32, 2)) *P(u32, 2) = v & 0xffffff; return S_OK; }
 
 // ======== WinRT: chuỗi và phần tối thiểu ========
