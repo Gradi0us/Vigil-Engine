@@ -21,6 +21,9 @@ chữ nhật rỗng: 0 4 FalseTrueFalse
 viền: TrueFalse
 vùng từ chữ nhật cực đại: True
 chuỗi: 2 dấu, 160 1 1
+đo chữ: True True True
+chữ dọc: True True
+khoảng quá dài: ArgumentException
 Format64bppPArgb
 độ căng tràn: 00
 nét: 3 1 1 1

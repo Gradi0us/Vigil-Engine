@@ -1291,12 +1291,12 @@ G(SetStringFormatMeasurableCharacterRanges) { NEED(arg(c, 0)); const int n = I32
 // ======== dàn chữ ========
 typedef struct { u32 ch; int src; double x, adv; int line; bool under, skip; } Cell;   // src: vị trí trong chuỗi gốc
 typedef struct { int from, to; double w, x; } Line;                                    // w: bề rộng không kể khoảng trắng cuối
-typedef struct { Cell *k; int n; Line *l; int lines; double em, height, ascent, pad, w; RF box; Face f; int fitted; bool vert, clip; double top; } Text;
+typedef struct { Cell *k; int n; Line *l; int lines; double em, height, ascent, pad, w; RF box; Face f; int fitted; bool vert, clip, rtl; double top; } Text;
 static void text_free(Text *t) { free(t->k); free(t->l); }
 static u64 text_lay(const Gfx *g, const u16 *s, int len, const u16 *name, int style, double em, RF box, const Format *f, Text *t) {
     *t = (Text){ 0 }; if (!f) f = &plain_format; if (len < 0) len = (int)wlen(s); (void)g;
     if (!face_of(name, style, &t->f)) return NoFamily;
-    t->em = em; t->height = em * t->f.line / t->f.upem; t->ascent = em * t->f.asc / t->f.upem; t->pad = f->tight ? 0 : em / 6; t->vert = f->flags & 2; t->box = box;
+    t->em = em; t->height = em * t->f.line / t->f.upem; t->ascent = em * t->f.asc / t->f.upem; t->pad = f->tight ? 0 : em / 6; t->vert = f->flags & 2; t->rtl = f->flags & 1; t->box = box;
     const double room = (t->vert ? box.h : box.w) - 2 * t->pad, tall = t->vert ? box.w : box.h; const bool wrap = (t->vert ? box.h : box.w) > 0 && !(f->flags & 0x1000);
     t->k = calloc((size_t)len + 4, sizeof(Cell)); t->l = calloc((size_t)len + 2, sizeof(Line)); if (!t->k || !t->l) { text_free(t); return NoMemory; }
     double x = 0; int line = 0, from = 0, brk = -1; u32 was = 0; double wasadv = 0; bool mark = false;
@@ -1338,10 +1338,11 @@ static void glyph_add(Path *p, const Face *f, int style, u32 ch, bool gid, doubl
     }
     free(s);
 }
-static Mat text_frame(const Text *t) { return t->vert ? (Mat){ { 0, 1, -1, 0, t->box.x + (t->box.w > 0 ? t->box.w : 0), t->box.y } } : m_move(t->box.x, t->box.y); }
+static double line_top(const Text *t, int i) { return t->vert && !t->rtl ? (t->lines - 1 - i) * t->height : t->top + i * t->height; } // chữ dọc: dòng đầu ở bên trái, trừ khi đọc từ phải sang
+static Mat text_frame(const Text *t) { return t->vert && !t->rtl ? (Mat){ { 0, 1, -1, 0, (float)(t->box.x + t->top + t->height * t->lines), t->box.y } } : t->vert ? (Mat){ { 0, 1, -1, 0, t->box.x + (t->box.w > 0 ? t->box.w : 0), t->box.y } } : m_move(t->box.x, t->box.y); }
 static void text_path(const Text *t, int style, Path *p) {
     const Mat o = text_frame(t);
-    for (int i = 0; i < t->lines; i++) { const Line *l = &t->l[i]; const double y = t->top + i * t->height + t->ascent; int run = -1;
+    for (int i = 0; i < t->lines; i++) { const Line *l = &t->l[i]; const double y = line_top(t, i) + t->ascent; int run = -1;
         for (int j = l->from; j <= l->to; j++) { const Cell *k = &t->k[j]; const bool un = j < l->to && k->under; if (j < l->to && k->ch > 32) { const Mat m = mul(m_move(l->x + k->x, y), o); const int was = p->n; glyph_add(p, &t->f, style, k->ch, false, t->em, &m); if (p->n > was) p->t[p->n - 1] |= 0x20; /* hết mỗi chữ có một dấu */ } if (un && run < 0) run = j; if (!un && run >= 0) { const double a = l->x + t->k[run].x, b = l->x + t->k[j - 1].x + t->k[j - 1].adv, h = t->em * .05, v = y + t->em * .09; const V2 q[4] = { at(&o, a, v), at(&o, b, v), at(&o, b, v + h), at(&o, a, v + h) }; p->fresh = true; for (int z = 0; z < 4; z++) path_pt(p, q[z].x, q[z].y, 1); path_close(p); run = -1; } }
         if (style & 8 && l->w > 0) { const double h = t->em * .05, v = y - t->em * .27; const V2 q[4] = { at(&o, l->x, v), at(&o, l->x + l->w, v), at(&o, l->x + l->w, v + h), at(&o, l->x, v + h) }; p->fresh = true; for (int z = 0; z < 4; z++) path_pt(p, q[z].x, q[z].y, 1); path_close(p); }
     }
@@ -1362,7 +1363,7 @@ G(MeasureCharacterRanges) {
     NEED(arg(c, 0), arg(c, 1), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 7)); const Format *s = P(Format, 5); if (I32(6) < s->nrange) return BadParam; const int all = I32(2) < 0 ? (int)wlen(P(u16, 1)) : I32(2); for (int i = 0; i < s->nrange; i++) if ((i64)s->range[i][0] + s->range[i][1] > all) return BadParam;
     if (P(RF, 4)->w < 0 || P(RF, 4)->h < 0) { for (int i = 0; i < s->nrange; i++) if (P(Region *, 7)[i]) { node_free(P(Region *, 7)[i]->n); P(Region *, 7)[i]->n = node_new(0); } return Ok; } // khung âm: vùng vô hạn
     Text t; const GFont *f = FNT(3); const u64 r = text_lay(GR, P(u16, 1), I32(2), f->name, f->style, em_world(GR, f), *P(RF, 4), s, &t); if (r) return r; const Mat o = text_frame(&t);
-    for (int i = 0; i < s->nrange; i++) { Region *q = P(Region *, 7)[i]; if (!q) continue; Path *p = path_new(1); if (!p) break; const int a = s->range[i][0], b = a + s->range[i][1]; for (int l = 0; l < t.lines; l++) { double x0 = 1e9, x1 = -1e9; int end = t.l[l].to; while (end > t.l[l].from && t.k[end - 1].ch == ' ' && !(s->flags & 0x800)) end--; /* khoảng trắng cuối dòng không được đo, trừ khi có MeasureTrailingSpaces */ for (int j = t.l[l].from; j < end; j++) if (t.k[j].src >= a && t.k[j].src < b) x0 = MIN(x0, t.k[j].x), x1 = MAX(x1, t.k[j].x + t.k[j].adv); if (x1 > x0) path_rect(p, t.l[l].x + x0, t.top + l * t.height, x1 - x0, t.height); } node_free(q->n); if (!p->n) { q->n = node_new(1); path_free(p); continue; } if (p->n == 4 && !t.vert) { q->n = rect_node((RF){ p->p[0].x, p->p[0].y, p->p[1].x - p->p[0].x, p->p[2].y - p->p[1].y }); path_free(p); } else if ((q->n = node_new(3))) q->n->path = p; node_map(q->n, &o); }
+    for (int i = 0; i < s->nrange; i++) { Region *q = P(Region *, 7)[i]; if (!q) continue; Path *p = path_new(1); if (!p) break; const int a = s->range[i][0], b = a + s->range[i][1]; for (int l = 0; l < t.lines; l++) { double x0 = 1e9, x1 = -1e9; int end = t.l[l].to; while (end > t.l[l].from && t.k[end - 1].ch == ' ' && !(s->flags & 0x800)) end--; /* khoảng trắng cuối dòng không được đo, trừ khi có MeasureTrailingSpaces */ for (int j = t.l[l].from; j < end; j++) if (t.k[j].src >= a && t.k[j].src < b) x0 = MIN(x0, t.k[j].x), x1 = MAX(x1, t.k[j].x + t.k[j].adv); if (x1 > x0) path_rect(p, t.l[l].x + x0, line_top(&t, l), x1 - x0, t.height); } node_free(q->n); if (!p->n) { q->n = node_new(1); path_free(p); continue; } if (p->n == 4 && !t.vert) { q->n = rect_node((RF){ p->p[0].x, p->p[0].y, p->p[1].x - p->p[0].x, p->p[2].y - p->p[1].y }); path_free(p); } else if ((q->n = node_new(3))) q->n->path = p; node_map(q->n, &o); }
     text_free(&t); return Ok;
 }
 GI(AddPathString) { NEED(arg(c, 0), arg(c, 1), arg(c, 3), arg(c, 6)); Text t; const u64 r = text_lay(NULL, P(u16, 1), I32(2), FAM(3)->name, I32(4), R(5), rect_at(arg(c, 6), 0, ints), P(Format, 7), &t); if (r) return r; Path p = { .fresh = true }; text_path(&t, I32(4), &p); PATH(0)->fresh = true; path_append(PATH(0), &p, false); if (p.n) PATH(0)->fresh = false; /* nét thêm sau chuỗi nối tiếp luôn, dù chữ cuối đã khép */ free(p.p); free(p.t); text_free(&t); return Ok; }

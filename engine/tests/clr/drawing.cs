@@ -27,6 +27,12 @@ static class T {
         using (var p = new GraphicsPath()) { p.AddLine(10, 1, 14, 1); Console.WriteLine("viền: " + p.IsOutlineVisible(13.4f, 1, Pens.Red) + p.IsOutlineVisible(13.5f, 1, Pens.Red)); }
         using (var p = new GraphicsPath()) { p.AddRectangle(new Rectangle(-4194304, -4194304, 8388608, 8388608)); using (var b = new Bitmap(4, 4)) using (var g = Graphics.FromImage(b)) Console.WriteLine("vùng từ chữ nhật cực đại: " + new Region(p).IsInfinite(g)); }
         using (var p = new GraphicsPath()) { p.AddString("mo", FontFamily.GenericSansSerif, 0, 10, new Point(20, 20), StringFormat.GenericDefault); p.AddLine(10, 10, 20, 20); int marks = 0; foreach (var t in p.PathTypes) if ((t & 0x20) != 0) marks++; var y = p.PathTypes; Console.WriteLine("chuỗi: " + marks + " dấu, " + (y[y.Length - 3] & 0xe0) + " " + y[y.Length - 2] + " " + y[y.Length - 1]); }
+        using (var b = new Bitmap(4, 4)) using (var g = Graphics.FromImage(b)) using (var f = new Font("Arial", 10)) using (var n = new StringFormat()) {
+            Func<string, RectangleF, int, int, RectangleF> at = (q, box, i, k) => { n.SetMeasurableCharacterRanges(new[] { new CharacterRange(i, k) }); return g.MeasureCharacterRanges(q, f, box, n)[0].GetBounds(g); };
+            var wide = new RectangleF(0, 0, 300, 100); Console.Write("đo chữ: " + (at("ab  ", wide, 2, 2).Width == 0) + " " + (at("ab", wide, 0, 2).Width > 0)); n.FormatFlags = StringFormatFlags.MeasureTrailingSpaces; Console.WriteLine(" " + (at("ab  ", wide, 2, 2).Width > 0));
+            n.FormatFlags = StringFormatFlags.DirectionVertical; var l1 = at("a\nb", wide, 0, 1); var l2 = at("a\nb", wide, 2, 1); n.LineAlignment = StringAlignment.Far; Console.WriteLine("chữ dọc: " + (l1.X < l2.X) + " " + (l1.X < at("a\nb", wide, 0, 1).X));
+            Bad("khoảng quá dài", () => at("ab", wide, 0, 3));
+        }
         using (var b = new Bitmap(3, 3, PixelFormat.Format64bppPArgb)) Console.WriteLine(b.PixelFormat);
         using (var b = new Bitmap(20, 20)) using (var g = Graphics.FromImage(b)) { g.DrawCurve(Pens.Black, new[] { new Point(0, 0), new Point(15, 5), new Point(5, 15) }, float.MaxValue); Console.WriteLine("độ căng tràn: " + b.GetPixel(0, 0).A + b.GetPixel(15, 5).A); }
         // bút nét đứt
