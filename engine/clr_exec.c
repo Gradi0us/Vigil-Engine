@@ -265,6 +265,7 @@ void clr_interp(ClrThread *t, Frame *unused) {
     OP(RET): fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; NEXT;
     OP(RET8): { const u64 v = S(u64, ip->a); fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; S(u64, ip->d) = v; NEXT; }
     OP(RETV): { u8 *const v = fp + ip->a; const u32 n = (u32)ip->b; fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; memmove(fp + ip->d, v, n); NEXT; }
+    OP(HOOK): { u64 v = 0; SAVE; if (!((ClrHook)ip->p)(t, fp, &v)) NEXT; fr--; t->fr = fr; ip = fr->ip; fp = fr->fp; S(u64, ip->d) = v; NEXT; } // xem com_hook
     OP(PXCK): { Object *const o = S(Object *, 0); if (unlikely(o && o->cls->proxy_of)) { if (t->px_skip == fr->m) { t->px_skip = NULL; NEXT; } Method *const w = px_method(fr->m); if (!w->ins) { SAVE; clr_prepare(t, w); } fr->m = w; ip = w->ins; GO; } NEXT; } // đầu phương thức của lớp MarshalByRefObject
     OP(PXNEW): { Method *const m = ip->p; SAVE; Object *const o = px_new(t, m->cls); S(Object *, ip->d) = o; S(Object *, ip->a) = o; ENTER(m, fp + ip->a); }
     OP(PXFLD): { Object *const o = S(Object *, ip->a); const bool far = o && o->cls->proxy_of; if (ip->d >= 0) S(Object *, ip->d) = far ? o : NULL; if (unlikely(far)) { SAVE; Object *const x = px_load(t, o, ip->p, ip->b == 0); if (ip->b == 2 && x->cls->proxy_of == NULL && !px_same(t, o, x)) clr_throw_new(t, "System", "InvalidOperationException", "Attempt to load field address from object in another domain."); S(Object *, ip->a) = x; } NEXT; }

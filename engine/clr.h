@@ -313,7 +313,7 @@ Object *const_box(ClrThread *t, Image *im, u32 coded_parent, Class *as); // hằ
 
 // ---- InternalCall ----
 typedef struct { const char *name; ICall fn; } IcEnt;    // "Lớp::Tên" hoặc "Lớp::Tên(kiểu,kiểu)"
-extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_marshal[], ic_sys[], ic_emit[], ic_remote[], ic_domain[], ic_perf[];
+extern const IcEnt ic_core[], ic_refl[], ic_io[], ic_globe[], ic_native[], ic_com[], ic_marshal[], ic_sys[], ic_emit[], ic_remote[], ic_domain[], ic_perf[];
 typedef struct Dom { struct Dom *next; int id; Object *ad, *setup; Array *data; char *name; bool dead, unloading; Class **k, **v; u32 n, mask; const char *dirs[8]; int ndirs; } Dom;
 extern bool px_dom; bool dom_neutral(Class *c); Class *dom_class(Dom *d, Class *c); int dom_cur(void); Object *dom_ad(ClrThread *t);
 static inline Class *dom_here(ClrThread *t, Class *c) { return unlikely(t && t->dom != NULL) && !c->shadow && dom_neutral(c) ? dom_class(t->dom, c) : c; }
@@ -325,6 +325,13 @@ char *mth_signame(Method *m, char *out, size_t cap);     // "Lớp::Tên(kiểu,
 #define RET(T, v) (*(ALIAS(T) *)r = (v))
 
 // ---- mã Windows ----
+typedef bool (*ClrHook)(ClrThread *t, u8 *a, void *r);   // chạy ở đầu một phương thức của thư viện; true: đã làm thay, r là kết quả (8 byte)
+ClrHook com_hook(const Method *m);                       // clr_com.c
+u64 native_stub(const char *dll, const char *name, ApiFn fn); // run.c
+u64 call_native(ClrThread *t, u64 fn, int n, const u64 *a, bool keep_err); u64 vcall(ClrThread *t, u64 p, int slot, int n, const u64 *a);
+u64 com_out(ClrThread *t, Object *o, Class *itf, u8 nt); Object *com_in(ClrThread *t, u64 p); void com_release(ClrThread *t, u64 p); u64 rcw_itf(ClrThread *t, Object *o, Class *itf); Object *ccw_object(u64 p); u32 itf_base(Class *c); // con trỏ COM: com_out đã AddRef, com_in không nhận quyền giữ
+void var_out(ClrThread *t, Object *o, u8 *n); Object *var_in(ClrThread *t, const u8 *n); u64 sa_from(ClrThread *t, Array *a, u32 vt); Array *sa_to(ClrThread *t, u64 p, Class *want, u32 vt); void sa_back(ClrThread *t, u64 p, Array *a, u32 vt); void sa_free(ClrThread *t, u64 p); // VARIANT, SAFEARRAY
+Class *disp_class(void); bool disp_ok(Object *o); void disp_table(u64 *v); u32 sa_vt(Class *e); _Noreturn void no_disp(ClrThread *t);
 bool cls_is_com(Class *c); bool com_has(ClrThread *t, Object *o, Class *itf); Method *com_method(Method *decl); void com_ctor(ClrThread *t, u8 *a, void *r); // COM: clr_native.c
 void pinvoke_prepare(ClrThread *t, Method *m);           // đặt m->icall
 u64 win(ClrThread *t, const char *dll, const char *fn, int n, const u64 *arg); // gọi API Windows từ C, cất GetLastError vào t->last_err

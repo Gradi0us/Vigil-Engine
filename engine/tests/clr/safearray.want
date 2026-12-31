@@ -1,0 +1,31 @@
+1 0 24
+8 7 11
+1 2 6
+2
+0 2 2.5
+3mộtTrueTrue
+99
+99
+4
+lệch kiểu
+0 String 12
+Double
+0 null
+1 DBNull 
+a Missing System.Reflection.Missing
+3 Int32 1
+8 String s
+e Decimal 5
+b Boolean True
+7 DateTime 630823680000000000
+16 Int32 5
+2003 Int32[] 2 1
+200b Boolean[] 2 True
+200e Decimal[] 2 1.25
+2012 UInt16[] 1 97
+2007 DateTime[] 1 ngày
+2003 5 8
+2 vào 6 hai
+40 3q2.5
+xong
+#thoát 0

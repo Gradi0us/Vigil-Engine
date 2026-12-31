@@ -345,7 +345,7 @@ static bool crawl_name(Method *m);
 // OP_PXFLD thay ô chứa proxy bằng một đối tượng tạm mang giá trị trường lấy từ xa, nên lệnh đọc ghi thường ngay sau vẫn đúng; ghi xong OP_PXFST gửi giá trị đi.
 static bool px_far(Tr *t, Ent *a, Field *f) { return px_mode && a->v == V_REF && !(a->k == E_SLOT && !a->off && t->cx->m->hasthis && !px_cbo(f->cls)) && px_mbr(f->cls); }
 static void px_own(Tr *t, Ent *a) { const i32 s = src(t, a); if (s != a->home) emit(t, OP_MOV8, a->home, s, 0, NULL); *a = (Ent){ .k = E_HOME, .v = V_REF, .c = a->c, .home = a->home, .size = 8, .ins = -1 }; }
-static bool gives_up(Method *m) { return crawl_name(m) || (px_mode && m->hasthis && px_mbr(m->cls) && strcmp(m->name, ".ctor")) || (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg; }
+static bool gives_up(Method *m) { return crawl_name(m) || com_hook(m) || (px_mode && m->hasthis && px_mbr(m->cls) && strcmp(m->name, ".ctor")) || (m->flags & (M_ABSTRACT | M_PINVOKE)) || m->is_icall || m->wrap || m->no_inline || (m->iflags & (MI_ICALL | MI_RUNTIME | MI_SYNC | MI_NOINLINE)) || m->vararg; }
 static int inline_state(Method *m) { // 1: có thể chép vào nơi gọi
     if (m->inl_state) return m->inl_state;
     int s = 2; Body b;
@@ -1009,6 +1009,7 @@ bool clr_translate(ClrThread *th, Method *m) {
         if (t->top > t->max) t->max = t->top;
     }
     if (clr_jit_on) emit(t, OP_HOT, 0, (i32)(60 / clr_jit_div), 0, NULL);
+    { const ClrHook h = com_hook(m); if (h) emit(t, OP_HOOK, 0, 0, 0, (void *)h); }
     if (m->hasthis && px_mode && px_mbr(m->cls)) emit(t, OP_PXCK, 0, 0, 0, m); else m->noprox = 1;
     if (m->iflags & MI_SYNC) emit(t, OP_SYNCENTER, 0, 0, 0, m);
     find_leaders(&cx);
