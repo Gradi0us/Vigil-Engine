@@ -294,6 +294,8 @@ static i64 find_at(const Sort *sort, const u16 *a, size_t n, const u16 *b, size_
     CeIter x, y; memset(&x, 0, sizeof x); memset(&y, 0, sizeof y); x.s = a; x.n = n; y.s = b; y.n = m; x.fl = y.fl = fl; x.sort = y.sort = sort; x.ascii = y.ascii = ascii_table(sort);
     Ce p, q;
     while (ce_next(&y, &q)) if (!ce_next(&x, &p) || memcmp(&p, &q, sizeof p)) return -1;
+    // Mẫu kết thúc bằng dấu nối, nháy đơn (không có trọng số riêng): nguồn phải ăn đúng các dấu ấy, như "-h" bắt đầu bằng "-"
+    while (x.specs < y.specs && x.qi == x.qn && x.i < x.n) { x.qi = x.qn = 0; ce_fill(&x); }
     if (x.qi != x.qn || x.specs != y.specs) return -1;
     for (int i = 0; i < x.specs; i++) if (x.spec[i].at != y.spec[i].at || x.spec[i].w != y.spec[i].w) return -1;
     return (i64)x.i;
