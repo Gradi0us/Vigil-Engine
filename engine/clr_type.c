@@ -390,6 +390,7 @@ void cls_layout(Class *c) {
             if (c->is_enum && !c->elem) { c->elem = ty; c->st = ty->st; }
             if (ty->is_vt) cls_layout(ty); else { ty->vsize = st_size[ty->st]; ty->align = (u8)(ty->vsize ? ty->vsize : 1); } // kiểu tham chiếu: chưa cần xếp ruột, nhờ vậy vòng qua lớp không thành lỗi
         }
+        if (c->is_enum && !c->elem && c->kind <= K_INST) { char n[400]; c->elem = K.i4; c->st = K.i4->st; set_bad(c, "Could not load type '%s' from assembly '%s' because it is an enum without an underlying value field.", cls_fullname(c, n, sizeof n, 0), c->im->name); }
         if (c->is_enum && c->elem) { c->vsize = c->elem->vsize; c->align = c->elem->align; end = c->vsize; maxal = c->align; }
         else if (kind == 0x10) { // chỉ rõ từng trường
             for (u32 i = 0; i < c->nfields; i++) { Field *f = &c->fields[i]; if (f->flags & F_STATIC) continue;
@@ -598,12 +599,47 @@ typedef struct { Class **v; u32 n, cap; } CVec;
 static bool cvec_add(CVec *s, Class *c) { for (u32 i = 0; i < s->n; i++) if (s->v[i] == c) return false; if (s->n == s->cap) { s->cap = s->cap * 2 + 8; s->v = realloc(s->v, s->cap * sizeof *s->v); } s->v[s->n++] = c; return true; }
 static void collect_itf(CVec *s, Class *i) { if (!cvec_add(s, i)) return; u32 n; Class **d = cls_ditfs(i, &n); for (u32 k = 0; k < n; k++) collect_itf(s, d[k]); }
 static Method *dim_find(Class *k, Class *it, Method *base, u32 *cnt);
+
+// ---- custom modifier: hai chữ ký chỉ khác nhau ở modreq/modopt là hai chữ ký khác nhau ----
+typedef struct ModCtx { Image *im; const struct ModCtx *up; u32 n; const u8 *arg[32]; } ModCtx; // đối số generic viết ở mệnh đề extends, vì chúng cũng mang modifier
+typedef struct { u32 n; struct { Class *c; u32 at; } v[24]; } Mods; // at: tham số << 8 | số lớp con trỏ, mảng bọc ngoài << 1 | modreq
+static void mods_type(Image *im, const u8 **p, const ModCtx *g, Mods *o, u32 at) {
+    for (;;) {
+        const u8 e = **p; if (e == ET_FNPTR) { sig_skip1(p); return; } ++*p;
+        switch (e) {
+        case ET_CMOD_REQD: case ET_CMOD_OPT: { const bool had = clr_pending_type_error(); Class *c = cls_token(im, tok_typedefref(sig_u(p)), NULL); if (!c && !had) clr_clear_type_error(); if (o->n < 24) { o->v[o->n].c = c; o->v[o->n++].at = at | (e == ET_CMOD_REQD); } continue; }
+        case ET_PTR: case ET_BYREF: case ET_SZARRAY: at += 2; continue; case ET_PINNED: case ET_SENTINEL: continue;
+        case ET_VALUETYPE: case ET_CLASS: case ET_MVAR: sig_u(p); return; case ET_INTERNAL: *p += 8; return;
+        case ET_VAR: { const u32 i = sig_u(p); if (g && i < g->n) { const u8 *q = g->arg[i]; mods_type(g->im, &q, g->up, o, at); } return; }
+        case ET_GENERICINST: { if (**p == ET_INTERNAL) *p += 9; else { ++*p; sig_u(p); } u32 n = sig_u(p); while (n--) mods_type(im, p, g, o, at); return; }
+        case ET_ARRAY: { mods_type(im, p, g, o, at + 2); sig_u(p); for (int k = 0; k < 2; k++) { u32 z = sig_u(p); while (z--) sig_u(p); } return; }
+        default: return;
+        }
+    }
+}
+static void mods_sig(Image *im, const u8 *p, const ModCtx *g, Mods *o) { const u8 cc = *p++; if (cc & 0x10) sig_u(&p); const u32 n = sig_u(&p); for (u32 i = 0; i <= n; i++) mods_type(im, &p, g, o, i << 8); }
+static bool mods_eq(Image *ia, const u8 *a, const ModCtx *ga, Image *ib, const u8 *b, const ModCtx *gb) {
+    Mods x, y; x.n = y.n = 0; mods_sig(ia, a, ga, &x); mods_sig(ib, b, gb, &y);
+    if (x.n != y.n) return false; for (u32 i = 0; i < x.n; i++) if (x.v[i].c != y.v[i].c || x.v[i].at != y.v[i].at) return false; return true;
+}
+static bool mods_override(Class *c, Method *m, Class *q, Method *o) { // m của c có đúng modifier của o, phương thức của lớp cha q
+    if (!m->sig || !o->sig) return true;
+    ModCtx s[24]; u32 k = 0; const ModCtx *g = NULL;
+    for (Class *x = c; x != q && x && k < 24; x = x->parent) {
+        const ModCtx *up = g; g = NULL; if (!x->parent || x->parent->kind != K_INST || x->kind > K_INST) continue; const u32 tok = tok_typedefref(md(x->im, T_TYPEDEF, x->row, 3));
+        if (tok >> 24 != T_TYPESPEC || (x->im->dyn && dyn_owns(x->im, tok))) continue;
+        const u8 *p = md_blob(x->im, md(x->im, T_TYPESPEC, tok & 0xffffff, 0), NULL); if (*p++ != ET_GENERICINST || *p == ET_INTERNAL) continue; p++; sig_u(&p);
+        ModCtx *n = &s[k++]; n->im = x->im; n->up = up; n->n = sig_u(&p); if (n->n > 32) continue; for (u32 i = 0; i < n->n; i++) { n->arg[i] = p; sig_skip1(&p); } g = n;
+    }
+    return mods_eq(m->im, m->sig, NULL, o->im, o->sig, g);
+}
 static Method *find_virtual(Class *c, Method *like, bool pub) {
+    Method *loose = NULL; // đúng kiểu nhưng khác modifier: chỉ dùng khi không có bản khớp hẳn
     for (; c; c = c->parent) {
         cls_members(c);
-        for (u32 i = 0; i < c->nmethods; i++) { Method *m = &c->methods[i]; if ((m->flags & M_VIRTUAL) && (!pub || (m->flags & 7) == 6) && !strcmp(m->name, like->name) && sig_same(m, like)) return m; }
+        for (u32 i = 0; i < c->nmethods; i++) { Method *m = &c->methods[i]; if ((m->flags & M_VIRTUAL) && (!pub || (m->flags & 7) == 6) && !strcmp(m->name, like->name) && sig_same(m, like)) { if (!m->sig || !like->sig || mods_eq(m->im, m->sig, NULL, like->im, like->sig, NULL)) return m; if (!loose) loose = m; } }
     }
-    return NULL;
+    return loose;
 }
 void cls_vtable(Class *c) {
     if (__atomic_load_n(&c->lv_vt, __ATOMIC_ACQUIRE) == 2) { if (unlikely(c->bad != NULL)) bad_class(c); return; }
@@ -640,7 +676,7 @@ void cls_vtable(Class *c) {
             if (!(m->flags & M_VIRTUAL)) continue;
             if (!(m->flags & M_NEWSLOT) && p) { // ghi đè: tìm từ dưới lên trong các lớp cha
                 for (Class *q = p; q && m->slot < 0; q = q->parent) { cls_members(q); for (u32 k = 0; k < q->nmethods; k++) { Method *o = &q->methods[k];
-                    if ((o->flags & M_VIRTUAL) && !strcmp(o->name, m->name) && ((o->flags & 7) != 1 || q->im == c->im) && sig_same(o, m)) { m->slot = o->slot; break; } } }
+                    if ((o->flags & M_VIRTUAL) && !strcmp(o->name, m->name) && ((o->flags & 7) != 1 || q->im == c->im) && sig_same(o, m) && mods_override(c, m, q, o)) { m->slot = o->slot; break; } } }
             }
             if (m->slot < 0) m->slot = (i32)n++;
             vt[m->slot] = m;
@@ -850,6 +886,7 @@ Method *mth_token(Image *im, u32 tok, const GCtx *g, Class **constr) {
         Class *c = memberref_parent(im, row, g); if (!c) return NULL;
         const char *name = md_name(im, T_MEMBERREF, row, 1); const u8 *sig = md_blob(im, md(im, T_MEMBERREF, row, 2), NULL);
         const u8 *q = sig; const u8 cc = *q++; const u32 ng = cc & 0x10 ? sig_u(&q) : 0, np = sig_u(&q);
+        Method *loose = NULL; // khớp kiểu nhưng khác modifier
         for (Class *k = c; k; k = k->parent) {
             cls_members(k);
             for (u32 i = 0; i < k->nmethods; i++) {
@@ -862,9 +899,11 @@ Method *mth_token(Image *im, u32 tok, const GCtx *g, Class **constr) {
                 Class **pv = np > 64 ? malloc(np * sizeof *pv) : par; bool ok = sig_types(im, sig, &mg, &ret, pv, np, &n, &va); mth_sig(m);
                 if (ok) { ok = n == m->nparams && type_same(ret, m->ret); for (u32 x = 0; ok && x < n; x++) ok = type_same(pv[x], m->params[x]); }
                 if (pv != par) free(pv);
-                if (ok) return m;
+                if (ok && mods_eq(im, sig, NULL, m->im, m->sig, NULL)) return m;
+                if (ok && !loose) loose = m;
             }
         }
+        if (loose) return loose;
         if (c->is_iface) { cls_vtable(c); for (u32 i = 0; i < K.object->nmethods; i++) if (!strcmp(K.object->methods[i].name, name)) return &K.object->methods[i]; }
         if (!clr_pending_type_error()) { char b[512]; clr_type_error("System", "MissingMethodException", "Method not found: '%s.%s'.", cls_fullname(c, b, sizeof b, 0), name); }
         return NULL;

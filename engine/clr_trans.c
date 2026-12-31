@@ -701,7 +701,7 @@ static bool intrinsic(Tr *t, Method *m, Ent *a, u32 n) { // phương thức hay 
 static void ld_token(Tr *t, u32 tok) {
     Ctx *cx = t->cx; void *h = NULL; Class *hc = K.rtypehandle; const u32 k = tok >> 24;
     if (cx->im->dyn && dyn_owns(cx->im, tok)) { const int d = dyn_kind(cx->im, tok); if (d == 1) h = cls_token(cx->im, tok, &cx->g); else if (d == 3) { h = fld_token(cx->im, tok, &cx->g); hc = K.rfieldhandle; } else { h = mth_token(cx->im, tok, &cx->g, NULL); hc = K.rmethodhandle; } }
-    else if (k == T_TYPEDEF || k == T_TYPEREF || k == T_TYPESPEC) h = cls_token(cx->im, tok, &cx->g);
+    else if (k == T_TYPEDEF || k == T_TYPEREF || k == T_TYPESPEC) { Class *c = cls_token(cx->im, tok, &cx->g); if (c && c->kind <= K_INST && !cx->im->dyn) cls_layout(c); h = c; }
     else if (k == T_FIELD) { h = fld_token(cx->im, tok, &cx->g); hc = K.rfieldhandle; }
     else if (k == T_METHOD || k == T_METHODSPEC) { h = mth_token(cx->im, tok, &cx->g, NULL); hc = K.rmethodhandle; }
     else if (k == T_MEMBERREF) { const u8 *s = md_blob(cx->im, md(cx->im, T_MEMBERREF, tok & 0xffffff, 2), NULL); if (*s == 6) { h = fld_token(cx->im, tok, &cx->g); hc = K.rfieldhandle; } else { h = mth_token(cx->im, tok, &cx->g, NULL); hc = K.rmethodhandle; } }
@@ -738,6 +738,10 @@ static const char *net_text(const u16 *q, u32 n) {
     for (size_t i = 0; i < sizeof map / sizeof *map; i++) { const char *a = map[i][0]; u32 k = 0; while (k < n && a[k] && q[k] == (u8)a[k]) k++; if (k == n && !a[k]) return map[i][1]; }
     return NULL;
 }
+static void debug_break(ClrThread *t, u8 *a, void *r) { // không có trình gỡ lỗi: Windows kết thúc chương trình với STATUS_BREAKPOINT
+    (void)t; (void)a; (void)r; fflush(stdout); fprintf(stderr, "\nUnhandled exception: a breakpoint has been reached (0x80000003).\n"); process_exit(0x80000003u);
+}
+static bool arg_bad(const Ent *e, Class *want) { return want->st == S_REF && (e->v == V_I4 || e->v == V_F || e->v == V_D || e->v == V_VT); } // số đưa vào chỗ của đối tượng
 static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body) {
     // biến cục bộ
     if (body->locals) {
@@ -779,7 +783,7 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         if (o == 0xfe) o = 0x100 + p[1];
         switch (o) {
         case 0x00: break;
-        case 0x01: clr_unsupported("lệnh break của trình gỡ lỗi");
+        case 0x01: { static Method bk; bk.icall = debug_break; bk.cls = K.object; bk.name = "break"; if (t->top + 8 > t->max) t->max = t->top + 8; flush(t); emit(t, OP_CALLIC, t->top, t->top, 0, &bk); break; }
         case 0x02: case 0x03: case 0x04: case 0x05: case 0x0e: case 0x109: { // ldarg
             const u32 k = o < 0x06 ? o - 2 : o == 0x0e ? p[1] : R16(p + 2); if (k >= cx->nargs) goto invalid;
             if (cx->inl && !cx->av[k].addr) { Ent a = cx->args[k]; Ent *e = push_raw(t, a.k, a.v, a.c, a.size); const i32 h = e->home; *e = a; e->home = h; e->ins = -1; if (k == 0 && cx->thisc && a.exact) e->exact = 1; }
@@ -804,16 +808,18 @@ static __attribute__((noinline)) bool translate_body(Tr *t, Ctx *cx, Body *body)
         case 0x27: { Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; } mth_sig(m); if (cx->ncl || cx->m->iflags & MI_SYNC) goto invalid; emit(t, OP_TAIL, 0, 0, OP_CALL, NULL); emit(t, OP_CALL, 0, 0, 0, m); dead = true; t->sp = cx->base_n; break; }
         case 0x28: case 0x6f: { // call, callvirt
             Method *m = mth_token(cx->im, R32(p + 1), &cx->g, NULL); if (!m || bad(t)) { t->fail = true; return false; }
-            if (o == 0x28 && !constr && (m->flags & M_ABSTRACT)) { clr_type_error("System", "BadImageFormatException", "Bad IL format."); t->fail = true; return false; }
+            if (cx->im->dyn && m->ngargs && !m->gdef && m->ngargs <= cx->g.nm) m = mth_inst(m, cx->g.m, m->ngargs); // Emit(Call, định nghĩa generic) nghĩa là M<!!0,...>
+            bool virt = o == 0x6f && m->hasthis; if (o == 0x28 && !constr && (m->flags & M_ABSTRACT) && m->cls->is_iface && cx->m->cls->is_iface) virt = true; // thân mặc định gọi phương thức trừu tượng của giao diện: .NET coi như callvirt
+            else if (o == 0x28 && !constr && (m->flags & M_ABSTRACT)) { clr_type_error("System", "BadImageFormatException", "Bad IL format."); t->fail = true; return false; }
             mth_sig(m); if (m->vararg) { if (m->is_pinvoke) m = va_pinvoke(t, m, cx->im, R32(p + 1), &cx->g); else va_pack(t, cx->im, R32(p + 1), &cx->g); if (t->fail) return false; }
-            access_check(t, m, NULL); do_call(t, m, o == 0x6f && m->hasthis, constr); constr = NULL; break;
+            access_check(t, m, NULL); do_call(t, m, virt, constr); constr = NULL; break;
         }
         case 0x29: { // calli
             const u8 *s = cx->im->dyn ? dyn_sig(cx->im, R32(p + 1)) : md_blob(cx->im, md(cx->im, T_SIGNATURE, R32(p + 1) & 0xffffff, 0), NULL); if (!s) goto invalid; Method *m = perm(sizeof *m); m->cls = K.object; m->name = "calli"; m->im = cx->im; m->sig = s; m->hasthis = (*s & 0x20) != 0 && !(*s & 0x40);
             m->gargs = cx->g.m; m->ngargs = cx->g.nm; if (cx->g.nc) { Class *q = perm(sizeof *q); *q = *K.object; q->gargs = cx->g.c; q->ngargs = cx->g.nc; m->cls = q; }
             mth_sig(m); if (bad(t)) return false;
             if ((*s & 0xf) != 0) { m->is_pinvoke = true; m->flags |= M_STATIC; }
-            bool tail = t->tail && !m->is_pinvoke; t->tail = false; Ent f = pop(t); const u32 n = m->nparams + m->hasthis; Ent a[260]; if (n > 256) goto invalid; for (u32 k = n; k--;) { a[k] = pop(t); if (!m->hasthis || k) coerce(t, &a[k], m->params[k - m->hasthis]); }
+            bool tail = t->tail && !m->is_pinvoke; t->tail = false; Ent f = pop(t); const u32 n = m->nparams + m->hasthis; Ent a[260]; if (n > 256) goto invalid; for (u32 k = n; k--;) { a[k] = pop(t); if (t->fail) return false; if ((!m->hasthis || k) && arg_bad(&a[k], m->params[k - m->hasthis])) goto invalid; if (!m->hasthis || k) coerce(t, &a[k], m->params[k - m->hasthis]); }
             flush_vol(t); const i32 base = t->top; const i32 end = n ? a[n - 1].home + a[n - 1].size : base; put(t, &f, end); if (end + 8 > t->max) t->max = end + 8;
             for (u32 k = 0; k < n; k++) if (a[k].k == E_ADDR) tail = false; set_args(t, a, n, 0); if (tail) emit(t, OP_TAIL, 0, base, OP_CALLPTR, NULL); const i32 d = m->ret->st != S_VOID ? push(t, m->ret) : base; if (base + 8 > t->max) t->max = base + 8; emit(t, OP_CALLPTR, d, base, end, m); break;
         }

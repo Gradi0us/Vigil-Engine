@@ -1,0 +1,15 @@
+True True True True
+com: InvalidOperationException
+mở: InvalidOperationException
+modifier: Same -> Same
+modifier: None -> Parent
+modifier: Opt -> Parent
+modifier: Other -> Parent
+modifier: Fwd -> Fwd
+modifier: Back -> Parent2
+base Version 7
+thiếu thân: TypeLoadException
+calli: InvalidProgramException
+generic Uri xa; plain xa; int 3; string s; 5
+sâu: PathTooLongException
+#thoát 0

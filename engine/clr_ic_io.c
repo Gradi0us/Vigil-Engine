@@ -11,7 +11,7 @@ static void err(ClrThread *t, i32 *e, bool ok) { if (e) *e = ok ? 0 : (i32)t->la
 BOOLIC(io_mkdir, 1, K32(CreateDirectoryW, A(u64, 0), 0)) BOOLIC(io_rmdir, 1, K32(RemoveDirectoryW, A(u64, 0))) BOOLIC(io_chdir, 1, K32(SetCurrentDirectoryW, A(u64, 0)))
 BOOLIC(io_move, 2, K32(MoveFileW, A(u64, 0), A(u64, 1))) BOOLIC(io_copy, 3, K32(CopyFileW, A(u64, 0), A(u64, 1), !A(u8, 2))) BOOLIC(io_del, 1, K32(DeleteFileW, A(u64, 0))) BOOLIC(io_repl, 4, K32(ReplaceFileW, A(u64, 1), A(u64, 0), A(u64, 2), A(u8, 3) ? 2 : 0, 0, 0))
 BOOLIC(io_setattr, 2, K32(SetFileAttributesW, A(u64, 0), A(u32, 1))) BOOLIC(io_close, 1, K32(CloseHandle, A(u64, 0))) BOOLIC(io_flush, 1, K32(FlushFileBuffers, A(u64, 0))) BOOLIC(io_cancel, 1, K32(CancelIoEx, A(u64, 0), 0))
-IC(io_cwd) { i32 *e = A(i32 *, 0); u16 b[1024]; const u32 n = (u32)K32(GetCurrentDirectoryW, 1024, (u64)b); err(t, e, n != 0); RET(String *, n ? str_u16(t, b, (i32)n) : NULL); }
+IC(io_cwd) { i32 *e = A(i32 *, 0); u16 b[4096]; const u32 n = (u32)K32(GetCurrentDirectoryW, 4096, (u64)b); if (n >= 4096) t->last_err = 206; err(t, e, n && n < 4096); RET(String *, n && n < 4096 ? str_u16(t, b, (i32)n) : NULL); }
 IC(io_getattr) { i32 *e = A(i32 *, 1); const u32 v = (u32)K32(GetFileAttributesW, A(u64, 0)); err(t, e, v != 0xffffffff); RET(u32, v); }
 IC(io_type) { i32 *e = A(i32 *, 1); const u32 v = (u32)K32(GetFileType, A(u64, 0)); err(t, e, v || !t->last_err); RET(u32, v); }
 IC(io_open) {

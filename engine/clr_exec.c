@@ -102,7 +102,8 @@ static __attribute__((noinline)) Method *cache_find(ClrThread *t, CallCache *k, 
 void clr_prepare(ClrThread *t, Method *m) { if (!m->ins && !clr_translate(t, m)) clr_throw_type_error(t); }
 static __attribute__((noinline)) u8 *new_array(ClrThread *t, Class *c, i64 n) { return (u8 *)arr_new(t, c, n); }
 static __attribute__((noinline)) void bad_call(ClrThread *t, Method *m) {
-    char b[600]; if (m->is_icall || (m->iflags & 3)) clr_unsupported("hàm nội bộ %s", mth_signame(m, b, sizeof b));
+    char b[600]; if (m->is_icall && m->cls->flags & 0x1000) clr_throw_new(t, "System", "InvalidOperationException", "Method '%s' of a ComImport class has no corresponding interface method.", mth_signame(m, b, sizeof b));
+    if (m->is_icall || (m->iflags & 3)) clr_unsupported("hàm nội bộ %s", mth_signame(m, b, sizeof b));
     clr_throw_new(t, "System", "EntryPointNotFoundException", "Entry point was not found.");
 }
 static __attribute__((noinline)) void no_access(ClrThread *t, void **v) { // v: phương thức đang chạy, phương thức hoặc trường bị cấm

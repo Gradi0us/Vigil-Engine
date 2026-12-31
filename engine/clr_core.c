@@ -700,7 +700,7 @@ IC(v_hash) {
 IC(d_alloc) { Object *d = A(Object *, 0); RET(Object *, obj_new(t, d->cls)); }
 static Method *minfo_method(Object *mi) { return FLD(mi, fld_off(mi->cls, "mhandle"), Method *); }
 IC(d_create) {
-    Class *c = type_arg(t, A(Object *, 0), "type"); Object *target = A(Object *, 1), *mi = A(Object *, 2); Method *m = minfo_method(mi); cls_members(c); cls_ready(c); mth_sig(m); if (m->is_open) throw_argp(t, "method", "Cannot bind to the target method because it contains unassigned generic parameters."); if (target && m->hasthis && m->flags & M_VIRTUAL && c->invoke) { mth_sig(c->invoke); if (c->invoke->nparams == m->nparams) { Method *v = vt_find(target->cls, m); if (v) m = v; } }
+    Class *c = type_arg(t, A(Object *, 0), "type"); Object *target = A(Object *, 1), *mi = A(Object *, 2); Method *m = minfo_method(mi); cls_members(c); cls_ready(c); mth_sig(m); if (m->ngargs && !m->gdef) throw_argp(t, "method", "Cannot bind to the target method because it contains unassigned generic parameters."); if (target && m->hasthis && m->flags & M_VIRTUAL && c->invoke) { mth_sig(c->invoke); if (c->invoke->nparams == m->nparams) { Method *v = vt_find(target->cls, m); if (v) m = v; } }
     Object *volatile keep = mi; Object *d = dlg_new(t, c, target, m); FLD(d, K.d_minfo, Object *) = keep; RET(Object *, d);
 }
 IC(d_virt) { Object *d = A(Object *, 0); Object *tg = FLD(d, K.d_target, Object *); Method *m = FLD(d, K.d_method, Method *); if (tg && m->hasthis) { Method *v = vt_find(tg->cls, m); if (v) m = v; } RET(Object *, m ? method_object(t, m, NULL) : NULL); }

@@ -361,7 +361,10 @@ static u32 sv_token(Sv *S, u32 tok, u32 op) {
     if (op == 0x29 || ({ Ent *e; Object *o = dyn_obj(im, tok, &e); o && is_a(o, "SignatureHelper"); })) { const u8 *q = dyn_sig(im, tok); if (!q) return tok; return 0x11000000u | SROW(T_SIGNATURE, sv_sigblob(S, im, q)); }
     if (!(tok & DYN) && !ent_get(im, tok)) { if (tb == T_METHOD) return 0x06000000u | S->mm[tok & 0xffffff]; if (tb == T_FIELD) return 0x04000000u | S->fm[tok & 0xffffff]; return tok; }
     const int k = dyn_kind(im, tok); if (k == DT) { Class *c = dyn_class(im, tok, NULL); te(S->t); const u32 v = sv_coded(S, c, op == 0xd0); return (u32)tt[v & 3] << 24 | v >> 2; }
-    if (k == DF) { Field *f = dyn_field(im, tok, NULL); te(S->t); return sv_field(S, f); } return sv_mtok(S, tok);
+    if (k == DF) { Field *f = dyn_field(im, tok, NULL); te(S->t); return sv_field(S, f); }
+    const u32 mk = sv_mtok(S, tok); if (op != 0x28 && op != 0x6f) return mk;
+    { Ent *e; Object *o = dyn_obj(im, tok, &e); Method *m = o ? obj_method(S->t, im, o, NULL, true) : NULL; if (!m || !m->ngargs || m->gdef) return mk; // gọi định nghĩa generic: Windows ghi MethodSpec M<!!0,...>
+      u32 *at = map_at(&S->mptr, (u64)m ^ 1ull << 60); if (!*at) { Buf b = { 0 }; b1(&b, 10); bu(&b, m->ngargs); for (u32 i = 0; i < m->ngargs; i++) { b1(&b, ET_MVAR); bu(&b, i); } const u32 r = 0x2b000000u | SROW(T_METHODSPEC, (mk & 0xffffff) << 1 | (mk >> 24 == T_MEMBERREF), sv_bufblob(S, &b)); *map_at(&S->mptr, (u64)m ^ 1ull << 60) = r; return r; } return *at; }
 }
 static void pad4(Buf *b, u32 n) { while (b->n % n) b1(b, 0); }
 static u32 sv_body(Sv *S, const u8 *p) { // thân do put_body viết: luôn đầu 12 byte

@@ -2310,6 +2310,7 @@ u32 cwd_set(const char *p) {
     if (!p || !*p || !path_host(p, h, sizeof h) || !path_full(p, f, sizeof f)) return E_NOPATH;
     if (stat(h, &st)) return path_err(h);
     if (!S_ISDIR(st.st_mode)) return E_NOTADIR;
+    if (a2w(f, -1, NULL, 0) > 259) return E_TOOLONG; // thư mục hiện tại không quá MAX_PATH - 2 chữ, chừa chỗ cho '\\' cuối
     if (chdir(h)) return errno_to_win(errno);
     LOCK(cwd_mu); snprintf(cur_dir, sizeof cur_dir, "%s", f); UNLOCK(cwd_mu);
     extern void peb_cwd(void);

@@ -155,7 +155,18 @@ IC(dm_unload) {
 }
 IC(dm_name) { Dom *d = dom_of(t, A(Object *, 0)); extern void ad_name0(ClrThread *, u8 *, void *); if (!d) { ad_name0(t, a, r); return; } RET(String *, str_utf8(t, d->name)); }
 #define AD(n) "System.AppDomain::" n
+static Class *cad_type(ClrThread *t, Object *s) { char *n = s ? str_c((String *)s) : NULL; Class *c = n ? type_by_name(t, n, NULL, false, true) : NULL; if (!c) { te(t); char b[600]; snprintf(b, sizeof b, "%s", n ? n : ""); free(n); clr_throw_new(t, "System", "TypeLoadException", "Could not load type '%s'.", b); } free(n); return c; }
+IC(cad_resolve) { // CADMethodRef.Resolve của mscorlib tìm theo tên và tham số nên nhầm M() với M<T>(); .NET gửi đúng phương thức
+    Object *o = A(Object *, 0); Class *k = o->cls; Array *pn = FLD(o, fld_off(k, "param_names"), Array *), *gn = FLD(o, fld_off(k, "generic_arg_names"), Array *); const bool ctor = FLD(o, fld_off(k, "ctor"), u8);
+    Class *c = cad_type(t, FLD(o, fld_off(k, "typeName"), Object *)), *pt[64], *gt[32]; const u32 np = pn ? (u32)pn->len : 0, ng = gn ? (u32)gn->len : 0; if (np > 64 || ng > 32) clr_unsupported("quá nhiều tham số qua AppDomain");
+    for (u32 i = 0; i < np; i++) pt[i] = cad_type(t, ARR(pn, Object *)[i]); for (u32 i = 0; i < ng; i++) gt[i] = cad_type(t, ARR(gn, Object *)[i]);
+    char *n = ctor ? strdup(".ctor") : str_c(FLD(o, fld_off(k, "methodName"), String *)); Method *got = NULL;
+    for (Class *q = c; q && !got; q = ctor ? NULL : q->parent) { cls_members(q); for (u32 i = 0; i < q->nmethods && !got; i++) { Method *m = &q->methods[i]; if (!m->hasthis || m->ngargs != ng || strcmp(m->name, n)) continue; if (ng) m = mth_inst(m, gt, ng); if (!m) continue; mth_sig(m); bool ok = m->nparams == np; for (u32 x = 0; ok && x < np; x++) ok = type_same(m->params[x], pt[x]); if (ok) got = m; } }
+    if (!got) { char b[300], e[500]; snprintf(b, sizeof b, "%s", n); free(n); te(t); clr_throw_new(t, "System.Runtime.Remoting", "RemotingException", "Method '%s' not found in type '%s'", b, cls_fullname(c, e, sizeof e, 0)); }
+    free(n); te(t); RET(Object *, method_object(t, got, NULL));
+}
 const IcEnt ic_domain[] = {
+    { "+System.Runtime.Remoting.Messaging.CADMethodRef::Resolve()", cad_resolve },
     { "System.Runtime.Remoting.Contexts.Context::RegisterContext", dm_pop }, { "System.Runtime.Remoting.Contexts.Context::ReleaseContext", dm_pop },
     { AD("createDomain"), dm_create }, { AD("getCurDomain"), dm_cur }, { AD("getRootDomain"), dm_root }, { AD("InternalSetDomain"), dm_set }, { AD("InternalSetDomainByID"), dm_setid }, { AD("InternalPushDomainRef"), dm_push }, { AD("InternalPushDomainRefByID"), dm_pushid }, { AD("InternalPopDomainRef"), dm_pop },
     { AD("InternalIsFinalizingForUnload"), dm_fin }, { AD("InternalGetProcessGuid"), dm_guid }, { AD("InternalUnload"), dm_unload }, { AD("getFriendlyName"), dm_name }, { "System.Threading.Thread::GetDomainID", dm_id },
