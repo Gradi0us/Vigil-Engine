@@ -18,6 +18,7 @@ static bool tight(const Dev *d) { return d && opt_on(OPT_MEM_BUDGET) && d->props
 
 const DxPresent *d3d11_presenter(void *unknown) __attribute__((weak));
 const DxPresent *d3d12_presenter(void *unknown) __attribute__((weak));
+int d3d12_swap_kind(void *unknown) __attribute__((weak)); void *d3d12_queue_device(void *queue) __attribute__((weak)); bool d3d12_back_busy(void *back) __attribute__((weak)); // nt_d3d12.c
 bool d3d11_back_busy(void *back) __attribute__((weak));    // nt_d3d11.c: chương trình còn cầm ảnh nền hoặc view của nó
 u64 screen_frames(void);                                   // screen.c: số khung màn hình đã nhận
 const float *dxgi_gamma(u32 *serial);                      // nt_d3d11.c hỏi lúc trình khung: 256 x 3 số, NULL nếu gamma thẳng
@@ -593,6 +594,7 @@ static u32 resize_impl(Chain *s, u32 count, u32 w, u32 h, u32 fmt, u32 flags) {
     fill_size(s, &w, &h);
     if (w > 16384 || h > 16384) return DXGI_ERROR_INVALID_CALL;
     if (!s->cycle && d3d11_back_busy) for (u32 i = 0; i < s->made; i++) if (d3d11_back_busy(s->buf[i])) { log_api("dxgi: ResizeBuffers khi chương trình còn giữ ảnh nền %u", i); return DXGI_ERROR_INVALID_CALL; }
+    if (s->cycle && d3d12_back_busy) for (u32 i = 0; i < s->made; i++) if (d3d12_back_busy(s->buf[i])) { log_api("dxgi: ResizeBuffers khi chương trình còn giữ ảnh nền %u", i); return DXGI_ERROR_INVALID_CALL; }
     const Desc1 old = s->d;
     const u32 old_src_w = s->src_w, old_src_h = s->src_h;
     swap_wait_latency(s->swap, 0);
@@ -640,7 +642,7 @@ static void chain_destroy(Base *b) {
 }
 static Output *chain_output(void) { Adapter *a = dxgi_default_adapter(); Output *o = a ? output_new(a) : NULL; if (a) base_release(&a->b); return o; }
 #define S Chain *s = P(Chain, 0)
-M(sc, GetDevice) { S; return com_qi(s->device, P(Guid, 1), P(void *, 2)); }
+M(sc, GetDevice) { S; return com_qi(s->cycle && d3d12_queue_device ? d3d12_queue_device(s->device) : s->device, P(Guid, 1), P(void *, 2)); } // Direct3D 12: trả thiết bị, không phải hàng đợi
 M(sc, Present) { S; return present(s, U32(1), U32(2)); }
 M(sc, Present1) { S; return present(s, U32(1), U32(2)); } // vùng bẩn và vùng cuộn chỉ là gợi ý: luôn đưa cả ảnh
 M(sc, GetBuffer) {
@@ -758,7 +760,9 @@ static u32 chain_new_impl(Factory *f, void *device, u64 hwnd, const Desc1 *d, co
 }
 
 static u32 chain_new(Factory *f, void *device, u64 hwnd, const Desc1 *d, const DescFull *full, Chain **out) {
-    u32 hr = chain_new_impl(f, device, hwnd, d, full, out);
+    const int kind = device && d3d12_swap_kind ? d3d12_swap_kind(device) : 0; i32 w, h; u32 hr; // Direct3D 12: chỉ nhận hàng đợi đồ hoạ, và mọi mô tả sai đều cùng một mã lỗi
+    if (kind == 2) hr = DXGI_ERROR_INVALID_CALL; else if (kind && hwnd && !gui_client_size(hwnd, &w, &h)) hr = 0x80070005u; else hr = chain_new_impl(f, device, hwnd, d, full, out);
+    if (kind && hr == E_INVALIDARG) hr = DXGI_ERROR_INVALID_CALL;
     history_graphics("dxgi_create_chain", hr);
     return hr;
 }

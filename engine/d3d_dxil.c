@@ -83,7 +83,7 @@ typedef struct { u8 enc; u64 v; } AOp;
 typedef struct { u32 n; AOp *op; } Abbrev;
 typedef struct { Abbrev *a; u32 n, cap; } AList;
 typedef struct Sig { u32 id; char name[48]; u8 comp, kind, interp, rows, cols; i32 row; u8 col; u32 idx[32]; u32 vars[32]; u32 base, stream; bool plain, at_vertex; struct Sig *twin; } Sig;
-typedef struct { ShRes r; u32 id; u32 sym; ShLoc loc, ctr; bool located, ctr_located, atomic, coherent, nonuni; u32 var, img, elem, ctrvar, elemvar[16], long_elem, long_var, offvar[2]; ShLoc offloc[2]; u8 offst[2]; } Res; // off*: bảng số byte lệch của buffer và của bộ đếm; offst: 0 chưa hỏi, 1 không có, 2 có
+typedef struct { ShRes r; u32 id; u32 sym; ShLoc loc, ctr; bool located, ctr_located, atomic, coherent, nonuni, big; u32 var, img, elem, ctrvar, elemvar[16], long_elem, long_var, offvar[2]; ShLoc offloc[2]; u8 offst[2]; } Res; // off*: bảng số byte lệch của buffer và của bộ đếm; offst: 0 chưa hỏi, 1 không có, 2 có
 typedef struct Exit { struct Exit *next; u32 target; u32 *pos, npos, cap; bool pinned; } Exit;
 typedef struct { u32 header, cont, merge; Exit *exits; } Loop;
 typedef struct {
@@ -220,6 +220,7 @@ static void read_constants(C *c) {
             v.d = mem(c, v.n * 8ul + 8); memcpy(v.d, c->op, c->nop * 8ul); break;
         case 12: case 20: { // GEP hằng: số lẻ thì đứng đầu là kiểu
             u32 at = c->nop & 1, n = (c->nop - at) / 2; v.k = VK_GEP; v.n = n; v.e = mem(c, n * 4ul + 4); for (u32 k = 0; k < n; k++) v.e[k] = vidx(c, (u32)c->op[at + 2 * k + 1]); if (!n) bail(c, "GEP hỏng"); break; }
+        case 11: if (c->nop > 2 && opn(c, 0) == 11 && t->k == TY_PTR) { v.k = VK_GEP; v.u = 1; v.n = 1; v.e = mem(c, 4); v.e[0] = vidx(c, (u32)opn(c, 2)); } else v.k = VK_NONE; break; // đổi kiểu con trỏ, u = 1
         default: v.k = VK_NONE; break; // biểu thức hằng khác: báo lỗi khi có nơi dùng
         }
         add_val(c, v);
@@ -398,8 +399,8 @@ static Res *heap_res(C *c, bool sampler, const Val *prop) {
     u32 a = (u32)e[0], b = (u32)e[1], kind = a & 255; Res r = { .id = ~0u, .sym = ~0u }; r.r.space = ~0u;
     if (sampler || kind == 14) { r.r.cls = RES_SAMPLER; r.r.compare = a >> 15 & 1; }
     else if (kind == 13) { if (b > 1u << 27) bail(c, "cbuffer quá lớn"); r.r.cls = RES_CBV; r.r.size = (b + 15) / 16; }
-    else { if (kind >= sizeof dims || !dims[kind]) bail(c, "loại tài nguyên %u trong heap chưa hỗ trợ", kind); r.r.cls = a >> 12 & 1 ? RES_UAV : RES_SRV; r.r.dim = dims[kind]; r.coherent = a >> 14 & 1; if (kind == 12) r.r.size = b; else if (kind != 11) r.r.comp = comp_kind(b & 255); if (kind == 12 && (b < 4 || b > 2048 || b & 3)) bail(c, "cỡ phần tử StructuredBuffer %u chưa hỗ trợ", b); }
-    for (u32 k = 0; k < c->nres; k++) { Res *q = &c->res[k]; if (q->id == ~0u && q->r.cls == r.r.cls && q->r.dim == r.r.dim && q->r.comp == r.r.comp && q->r.size == r.r.size && q->r.compare == r.r.compare && q->coherent == r.coherent) return q; }
+    else { if (kind >= sizeof dims || !dims[kind]) bail(c, "loại tài nguyên %u trong heap chưa hỗ trợ", kind); r.r.cls = a >> 12 & 1 ? RES_UAV : RES_SRV; r.r.dim = dims[kind]; r.coherent = a >> 14 & 1; if (kind == 12) r.r.size = b; else if (kind != 11) { r.r.comp = comp_kind(b & 255); r.big = (b & 255) == 6 || (b & 255) == 7 || ((b & 255) - 4 < 2 && (b >> 8 & 255) == 2); } if (kind == 12 && (b < 4 || b > 2048 || b & 3)) bail(c, "cỡ phần tử StructuredBuffer %u chưa hỗ trợ", b); }
+    for (u32 k = 0; k < c->nres; k++) { Res *q = &c->res[k]; if (q->id == ~0u && q->r.cls == r.r.cls && q->r.dim == r.r.dim && q->r.comp == r.r.comp && q->big == r.big && q->r.size == r.r.size && q->r.compare == r.r.compare && q->coherent == r.coherent) return q; }
     if (c->nres > 4096) bail(c, "quá nhiều tài nguyên");
     PUSH(c, c->res, c->nres, c->res_cap) = r; return &c->res[c->nres - 1]; // chỉ thêm trong scan_uses, trước khi có ai giữ con trỏ Res
 }
@@ -426,13 +427,14 @@ static Handle handle(C *c, u32 v) {
     }
     bail(c, "handle không lần được về tài nguyên");
 }
+static u32 width(C *c, u32 ty);
 static void scan_uses(C *c) { // cờ của từng tài nguyên phải biết trước khi hỏi locate
     for (u32 k = 0; k < c->nin; k++) {
         const Inst *i = &c->in[k]; if (i->dx < 0) continue;
         if ((i->dx >= 60 && i->dx <= 65) || i->dx == 73 || i->dx == 74 || i->dx == 81 || i->dx == 223 || i->dx == 224) { operand(c, i, 2); handle(c, i->v[2]); handle(c, i->v[1]); }
         bool rd_ = false, wr = false, at = false, cnt = false;
         switch (i->dx) { case 66: case 68: case 139: case 72: case 81: case 60: case 61: case 62: case 63: case 64: case 65: case 73: case 74: rd_ = true; break; case 67: case 69: case 140: case 225: wr = true; break; case 78: case 79: rd_ = wr = at = true; break; case 70: cnt = true; break; case 58: case 59: rd_ = true; break; default: continue; }
-        operand(c, i, 1); Res *r = handle(c, i->v[1]).r; r->r.read |= rd_; r->r.written |= wr; r->atomic |= at; r->r.counter |= cnt;
+        operand(c, i, 1); Res *r = handle(c, i->v[1]).r; r->r.read |= rd_; r->r.written |= wr; r->atomic |= at; r->r.counter |= cnt; if (at && width(c, i->ty) == 64) r->big = true; // dxc ghi phần tử 64 bit của ảnh thành hai số 32 bit: chỉ phép nguyên tử mới lộ ra
     }
 }
 
@@ -471,7 +473,7 @@ static void read_resources(C *c, const Md *l) {
                 u32 kind = (u32)md_num(c, e, 6, 0); if (kind >= sizeof dims || !dims[kind]) bail(c, kind == 16 ? "ray tracing chưa hỗ trợ" : "loại tài nguyên %u chưa hỗ trợ", kind); r.r.dim = dims[kind];
                 const Md *x = md_kid(c, e, q ? 10 : 8); u32 et = 9; if (q) r.coherent = md_num(c, e, 7, 0) & 1;
                 for (u32 j = 0; j + 1 < x->n && x->k == 3; j += 2) { u64 tag = md_num(c, x, j, 99); if (tag == 0) et = (u32)md_num(c, x, j + 1, 9); else if (tag == 1) r.r.size = (u32)md_num(c, x, j + 1, 4); }
-                r.r.comp = comp_kind(et); if (r.r.dim == DIM_STRUCT && (r.r.size < (c->native16 ? 2 : 4) || r.r.size > 2048 || r.r.size & (c->native16 ? 1 : 3))) bail(c, "cỡ phần tử StructuredBuffer %u chưa hỗ trợ", r.r.size);
+                r.big = et == 6 || et == 7; r.r.comp = comp_kind(et); if (r.r.dim == DIM_STRUCT && (r.r.size < (c->native16 ? 2 : 4) || r.r.size > 2048 || r.r.size & (c->native16 ? 1 : 3))) bail(c, "cỡ phần tử StructuredBuffer %u chưa hỗ trợ", r.r.size);
             }
             if (c->nres > 4096) bail(c, "quá nhiều tài nguyên");
             PUSH(c, c->res, c->nres, c->res_cap) = r;
@@ -652,12 +654,16 @@ static u32 block_of(C *c, u32 elem, u32 stride, u32 count, bool ro) { // struct 
     u32 a = spv_id(M), s = spv_id(M); if (count) SPV_OP(M, SPV_GLOBALS, SpvOpTypeArray, a, elem, UC(count)); else SPV_OP(M, SPV_GLOBALS, SpvOpTypeRuntimeArray, a, elem); SPV_DECO(M, a, SpvDecorationArrayStride, stride);
     SPV_OP(M, SPV_GLOBALS, SpvOpTypeStruct, s, a); SPV_DECO(M, s, SpvDecorationBlock); SPV_DECO_M(M, s, 0, SpvDecorationOffset, 0); if (ro) SPV_DECO_M(M, s, 0, SpvDecorationNonWritable); return s;
 }
+// Ảnh UAV 64 bit có phép nguyên tử (visibility buffer của Unreal 5): phải nhìn bằng định dạng R64, nằm ở mảng descriptor riêng. Không có phép nguyên tử thì nhìn như hai số 32 bit
+static bool wide_image(const Res *r) { return r->big && r->atomic && r->r.cls == RES_UAV && r->r.dim >= DIM_1D; }
+static u32 long_t(C *c, const Res *r) { spv_cap(M, SpvCapabilityInt64); return spv_int(M, 64, r->r.comp == 1); }
 static u32 image_type(C *c, Res *r) {
     bool uav = r->r.cls == RES_UAV; u32 dim = SpvDim2D, arr = 0, ms = 0, t = r->r.comp == 0 ? c->f32t : r->r.comp == 1 ? c->i32t : c->u32t;
     switch (r->r.dim) { case DIM_TBUF: dim = SpvDimBuffer; spv_cap(M, uav ? SpvCapabilityImageBuffer : SpvCapabilitySampledBuffer); break; case DIM_1DA: arr = 1; /* fall through */ case DIM_1D: dim = SpvDim1D; spv_cap(M, uav ? SpvCapabilityImage1D : SpvCapabilitySampled1D); break;
     case DIM_2DA: arr = 1; break; case DIM_2DMSA: arr = 1; if (uav) spv_cap(M, SpvCapabilityImageMSArray); /* fall through */ case DIM_2DMS: ms = 1; if (uav) spv_cap(M, SpvCapabilityStorageImageMultisample); break; case DIM_3D: dim = SpvDim3D; break; case DIM_CUBEA: arr = 1; spv_cap(M, SpvCapabilitySampledCubeArray); /* fall through */ case DIM_CUBE: dim = SpvDimCube; break; default: break; }
     u32 fmt = SpvImageFormatUnknown; if (uav && r->atomic) { fmt = r->r.comp == 0 ? SpvImageFormatR32f : r->r.comp == 1 ? SpvImageFormatR32i : SpvImageFormatR32ui; }
     else if (uav) { if (r->r.read) spv_cap(M, SpvCapabilityStorageImageReadWithoutFormat); if (r->r.written) spv_cap(M, SpvCapabilityStorageImageWriteWithoutFormat); }
+    if (wide_image(r)) { spv_ext(M, "SPV_EXT_shader_image_int64"); spv_cap(M, SpvCapabilityInt64ImageEXT); t = long_t(c, r); fmt = r->r.comp == 1 ? SpvImageFormatR64i : SpvImageFormatR64ui; }
     return SPV_TYPE(M, SpvOpTypeImage, t, dim, 0, arr, ms, uav ? 2 : 1, fmt);
 }
 static void locate(C *c, Res *r, const ShRes *q, ShLoc *l) { memset(l, 0, sizeof *l); if (!c->o->locate || !c->o->locate(c->o->who, c->stage, q, l)) bail(c, "không có chỗ gắn cho %s%u space %u", (const char *[]){ "b", "t", "u", "s" }[r->r.cls & 3], q->reg, q->space); }
@@ -678,8 +684,7 @@ static u32 index_caps(const Res *r, bool nu) {
     if (r->r.dim == DIM_TBUF) return r->r.cls == RES_UAV ? (nu ? SpvCapabilityStorageTexelBufferArrayNonUniformIndexing : SpvCapabilityStorageTexelBufferArrayDynamicIndexing) : nu ? SpvCapabilityUniformTexelBufferArrayNonUniformIndexing : SpvCapabilityUniformTexelBufferArrayDynamicIndexing;
     return r->r.cls == RES_UAV ? (nu ? SpvCapabilityStorageImageArrayNonUniformIndexing : SpvCapabilityStorageImageArrayDynamicIndexing) : nu ? SpvCapabilitySampledImageArrayNonUniformIndexing : SpvCapabilitySampledImageArrayDynamicIndexing;
 }
-static u32 off_words(C *c, Res *r, bool counter, bool fixed, u32 k, u32 hindex, bool lib) { // descriptor bị kéo xuống lề của driver: số từ phải cộng thêm
-    if (!c->o->spec[2] || !c->o->locate || r->r.cls == RES_CBV || !(is_buf(r) || (r->r.dim == DIM_TBUF && r->r.cls != RES_SAMPLER && c->o->spec[2] & 2))) return 0; // bit 1: cả buffer có định dạng, bảng ghi số phần tử nhân 4
+static u32 slot_word(C *c, Res *r, bool counter, bool fixed, u32 k, u32 hindex, bool lib) { // số 32 bit đi kèm ô descriptor, 0 nếu không có bảng
     if (!r->offst[counter]) {
         ShRes q = r->r; q.dim = DIM_NONE; q.counter = counter ? 3 : 2; ShLoc *l = &r->offloc[counter]; memset(l, 0, sizeof *l); r->offst[counter] = c->o->locate(c->o->who, c->stage, &q, l) ? 2 : 1;
         if (r->offst[counter] == 2 && l->how == LOC_SET) {
@@ -691,7 +696,11 @@ static u32 off_words(C *c, Res *r, bool counter, bool fixed, u32 k, u32 hindex, 
     if (r->offst[counter] == 1) return 0;
     const ShLoc *l = &r->offloc[counter]; u32 v; if (l->how == LOC_PUSH) v = push_word(c, UC(l->offset / 4));
     else { u32 ix = fixed ? UC(l->index + k - r->r.reg) : add_u(c, val(c, hindex), UC(l->index - (lib ? 0 : r->r.reg))); if (l->offset & 0x80000000u) ix = add_u(c, ix, push_word(c, UC((l->offset & 0x7fffffffu) / 4))); v = VAL(SpvOpLoad, c->u32t, VAL(SpvOpAccessChain, spv_ptr(M, SpvStorageClassStorageBuffer, c->u32t), r->offvar[counter], UC(0), ix)); }
-    return VAL(SpvOpShiftRightLogical, c->u32t, v, UC(2));
+    return v;
+}
+static u32 off_words(C *c, Res *r, bool counter, bool fixed, u32 k, u32 hindex, bool lib) { // descriptor bị kéo xuống lề của driver: số từ phải cộng thêm
+    if (!c->o->spec[2] || !c->o->locate || r->r.cls == RES_CBV || !(is_buf(r) || (r->r.dim == DIM_TBUF && r->r.cls != RES_SAMPLER && c->o->spec[2] & 2))) return 0; // bit 1: cả buffer có định dạng, bảng ghi số phần tử nhân 4
+    const u32 v = slot_word(c, r, counter, fixed, k, hindex, lib); return v ? VAL(SpvOpShiftRightLogical, c->u32t, v, UC(2)) : 0;
 }
 static Ref ref_of(C *c, u32 hv, bool counter);
 static Ref ref(C *c, u32 hv, bool counter) {
@@ -703,6 +712,7 @@ static Ref ref_of(C *c, u32 hv, bool counter) {
     Handle h = handle(c, hv); Res *r = h.r; u64 k = 0; bool fixed = h.index == ~0u || idx_const(c, h.index, &k), lib = r->sym != ~0u && h.index != ~0u && c->in[c->val[hv].k == VK_INST ? c->val[hv].u : 0].dx == 160; if (h.index == ~0u) k = r->r.reg; else if (lib) k += r->r.reg;
     u32 rel_ = (u32)k - r->r.reg; if (fixed && r->r.count && rel_ >= r->r.count) bail(c, "chỉ số tài nguyên ngoài dải khai báo");
     bool *done = counter ? &r->ctr_located : &r->located; ShLoc *l = counter ? &r->ctr : &r->loc; ShRes q = r->r; if (counter) { q.dim = DIM_NONE; q.counter = 1; }
+    const bool wide = !counter && wide_image(r); if (wide) q.counter = 4;
     if (!*done) { locate(c, r, &q, l); *done = true; }
     Ref o = { .r = r, .l = *l, .nonuni = h.nonuni && !fixed };
     if (l->how != LOC_SET) o.nonuni = false;
@@ -718,7 +728,8 @@ static Ref ref_of(C *c, u32 hv, bool counter) {
     if (!*var) { *var = res_var(c, r, l, o.sc, elem); if (r->coherent && !counter) SPV_DECO(M, *var, SpvDecorationCoherent); char nm[24]; snprintf(nm, sizeof nm, "%c%u_%u%s", "btus"[r->r.cls & 3], r->r.reg, r->r.space, counter ? "_dem" : ""); spv_name(M, *var, nm); }
     if (!array) { o.ptr = *var; o.nonuni = false; return o; }
     u32 ix = fixed ? UC(l->index + rel_) : add_u(c, val(c, h.index), UC(l->index - (lib ? 0 : r->r.reg))); if (heap) ix = add_u(c, ix, push_word(c, UC((l->offset & 0x7fffffffu) / 4)));
-    if (!fixed || heap) spv_cap(M, (int)index_caps(r, false));
+    if (wide) { ix = slot_word(c, r, false, fixed, (u32)k, h.index, lib); if (!ix) bail(c, "ảnh 64 bit thiếu bảng chỉ số"); }
+    if (!fixed || heap || wide) spv_cap(M, (int)index_caps(r, false));
     if (o.nonuni) { spv_cap(M, SpvCapabilityShaderNonUniform); spv_cap(M, (int)index_caps(r, true)); mark_nu(c, ix); }
     o.ix = ix; o.ptr = VAL(SpvOpAccessChain, spv_ptr(M, (int)o.sc, elem), *var, ix); if (o.nonuni) mark_nu(c, o.ptr); return o;
 }
@@ -771,6 +782,15 @@ static Ptr pointer(C *c, u32 v, int depth) {
     if (i && i->op == 19) { if (!x->ids[0]) bail(c, "alloca chưa khai"); return (Ptr){ x->ids[0], i->l[0], SpvStorageClassFunction }; }
     if (i && i->op == 48) return pointer(c, i->v[0], depth + 1);
     if (i && i->dx == 170) { const Ty *t = type_at(c, i->ty); if (t->k != TY_PTR || !t->n || c->stage != SH_MS) bail(c, "payload hỏng"); return (Ptr){ payload_var(c, t->e[0]), t->e[0], SpvStorageClassTaskPayloadWorkgroupEXT }; }
+    const bool turned = i && i->op == 3 && i->sub == 11;
+    if (turned || (x->k == VK_GEP && x->u)) { // nhìn ô nhớ bằng kiểu khác: chỉ nhận về số đơn, nằm ở phần tử đầu
+        Ptr q = pointer(c, turned ? i->v[0] : x->e[0], depth + 1); const Ty *want = type_at(c, turned ? i->ty : x->ty); u32 w[16], m = 0; w[m++] = q.id;
+        if (want->k != TY_PTR || !want->n || !width(c, want->e[0])) bail(c, "ép kiểu con trỏ chưa hỗ trợ");
+        for (const Ty *t; t = type_at(c, q.ty), t->k == TY_ARRAY || t->k == TY_STRUCT;) { if (!t->n && t->k == TY_STRUCT) bail(c, "struct rỗng"); if (m > 15) bail(c, "GEP quá sâu"); q.ty = t->e[0]; w[m++] = UC(0); }
+        if (width(c, q.ty) != width(c, want->e[0])) bail(c, "ép con trỏ %u sang %u bit chưa hỗ trợ", width(c, q.ty), width(c, want->e[0]));
+        if (m > 1) q.id = spv_val(M, SpvOpAccessChain, spv_ptr(M, (int)q.sc, sty(c, q.ty, 0)), (int)m, w);
+        return q;
+    }
     if (i && i->op == 43) { e = i->v; n = i->nv; } else if (x->k == VK_GEP) { e = x->e; n = x->n; } else bail(c, "con trỏ dạng này chưa hỗ trợ");
     Ptr p = pointer(c, e[0], depth + 1); if (n < 2) return p; u64 k0; if (e[1] >= c->nval || !const_u(&c->val[e[1]], &k0) || k0) bail(c, "GEP: chỉ số đầu phải là 0"); if (n == 2) return p; if (n > 16) bail(c, "GEP quá sâu");
     u32 w[16], m = 0; w[m++] = p.id;
@@ -887,8 +907,9 @@ static void op_sample(C *c, const Inst *i) {
 }
 static void op_texture_load(C *c, const Inst *i) {
     operand(c, i, 8); Ref t = ref(c, i->v[1], false); const Res *r = t.r; int dim = r->r.dim, sd = space_dims(dim), nc = sd + is_array(dim); bool ms = dim == DIM_2DMS || dim == DIM_2DMSA, uav = r->r.cls == RES_UAV; if (is_buf(r) || dim == DIM_CUBE || dim == DIM_CUBEA || r->r.cls == RES_SAMPLER) bail(c, "textureLoad trên tài nguyên không hợp");
-    u32 co = icoord(c, i, 3, nc, uav || dim == DIM_TBUF ? 0 : sd), im = img_load(c, &t), st = img_scalar(c, r), v4 = spv_vec(M, st, 4), v, m = undef(c, i->v[2]) ? UC(0) : val(c, i->v[2]);
+    u32 co = icoord(c, i, 3, nc, uav || dim == DIM_TBUF ? 0 : sd), im = img_load(c, &t), st = wide_image(r) ? long_t(c, r) : img_scalar(c, r), v4 = spv_vec(M, st, 4), v, m = undef(c, i->v[2]) ? UC(0) : val(c, i->v[2]);
     if (ms) v = VAL(uav ? SpvOpImageRead : SpvOpImageFetch, v4, im, co, SpvImageOperandsSampleMask, m); else if (uav) v = VAL(SpvOpImageRead, v4, im, co); else if (dim == DIM_TBUF) v = VAL(SpvOpImageFetch, v4, im, co); else v = VAL(SpvOpImageFetch, v4, im, co, SpvImageOperandsLodMask, m);
+    if (wide_image(r)) { u32 v2 = spv_vec(M, c->u32t, 2), p = VAL(SpvOpBitcast, v2, VAL(SpvOpCompositeExtract, long_t(c, r), v, 0)); st = c->u32t; v = VAL(SpvOpCompositeConstruct, spv_vec(M, st, 4), p, UC(0), UC(0)); }
     ret_vec(c, i, v, st, 4);
 }
 static void op_dimensions(C *c, const Inst *i) {
@@ -908,10 +929,10 @@ static u32 long_ptr(C *c, Ref *r, u32 a, u32 b) { // con trỏ tới một số 
     P = spv_ptr(M, (int)sc, L); return nu(c, r, VAL(SpvOpAccessChain, P, base, UC(0), at));
 }
 static void op_atomic(C *c, const Inst *i) { // 78: op, handle, phép, c0, c1, c2, giá trị. 79: op, handle, c0, c1, c2, so sánh, mới
-    bool cas = i->dx == 79; u32 at = cas ? 2 : 3; operand(c, i, 6); Ref r = ref(c, i->v[1], false); u32 p, t = c->u32t; if (r.r->r.cls != RES_UAV || r.l.how == LOC_PUSH) bail(c, "phép nguyên tử trên tài nguyên không hợp"); bool big = width(c, i->ty) == 64; if (width(c, i->ty) != 32 && !(big && is_buf(r.r))) bail(c, "phép nguyên tử %u bit trên ảnh chưa hỗ trợ", width(c, i->ty));
-    if (big) { spv_cap(M, SpvCapabilityInt64Atomics); t = u64t(c); p = long_ptr(c, &r, i->v[at], i->v[at + 1]); }
+    bool cas = i->dx == 79; u32 at = cas ? 2 : 3; operand(c, i, 6); Ref r = ref(c, i->v[1], false); u32 p, t = c->u32t; if (r.r->r.cls != RES_UAV || r.l.how == LOC_PUSH) bail(c, "phép nguyên tử trên tài nguyên không hợp"); bool big = width(c, i->ty) == 64; const bool wide = big && wide_image(r.r); if (width(c, i->ty) != 32 && !(big && is_buf(r.r)) && !wide) bail(c, "phép nguyên tử %u bit trên tài nguyên loại %u (phần tử 64 bit: %d) chưa hỗ trợ", width(c, i->ty), r.r->r.dim, r.r->big);
+    if (big && !wide) { spv_cap(M, SpvCapabilityInt64Atomics); t = u64t(c); p = long_ptr(c, &r, i->v[at], i->v[at + 1]); }
     else if (is_buf(r.r)) p = word_ptr(c, &r, raw_word(c, r.r, i->v[at], i->v[at + 1]));
-    else { int d = r.r->r.dim, n = space_dims(d) + is_array(d); t = img_scalar(c, r.r); p = nu(c, &r, VAL(SpvOpImageTexelPointer, spv_ptr(M, SpvStorageClassImage, t), r.ptr, d == DIM_TBUF ? texel_at(c, &r, icoord(c, i, at, n, 0)) : icoord(c, i, at, n, 0), UC(0))); }
+    else { int d = r.r->r.dim, n = space_dims(d) + is_array(d); t = wide ? long_t(c, r.r) : img_scalar(c, r.r); if (wide) spv_cap(M, SpvCapabilityInt64Atomics); p = nu(c, &r, VAL(SpvOpImageTexelPointer, spv_ptr(M, SpvStorageClassImage, t), r.ptr, d == DIM_TBUF ? texel_at(c, &r, icoord(c, i, at, n, 0)) : icoord(c, i, at, n, 0), UC(0))); }
     u32 want = sty(c, i->ty, 0), v, x = cast_to(c, val(c, i->v[6]), want, t);
     if (cas) v = VAL(SpvOpAtomicCompareExchange, t, p, UC(1), UC(0), UC(0), x, cast_to(c, val(c, i->v[5]), want, t));
     else { static const u16 ops[] = { SpvOpAtomicIAdd, SpvOpAtomicAnd, SpvOpAtomicOr, SpvOpAtomicXor, SpvOpAtomicSMin, SpvOpAtomicSMax, SpvOpAtomicUMin, SpvOpAtomicUMax, SpvOpAtomicExchange }; u32 k = arg_u(c, i, 2); if (k > 8 || (t == c->f32t && k != 8)) bail(c, "phép nguyên tử %u chưa hỗ trợ", k); v = VAL(ops[k], t, p, UC(1), UC(0), x); }
@@ -1065,7 +1086,10 @@ static void emit_dx(C *c, const Inst *i) {
     case 219: { bool sg = arg_u(c, i, 1) & 1; u32 x = A(2), it = sg ? c->i32t : u; for (u32 k = 0; k < 4; k++) if (wants(c, i, k)) defc(c, i, k, to_ty(c, VAL(sg ? SpvOpBitFieldSExtract : SpvOpBitFieldUExtract, it, cast_to(c, x, u, it), UC(8 * k), UC(8)), it, ety(c, i, k))); break; }
     case 220: { u32 mode = arg_u(c, i, 1), r = UC(0); for (u32 k = 0; k < 4; k++) { operand(c, i, 2 + k); u32 x = from_ty(c, i->v[2 + k], c->i32t); if (mode) x = GLSL(GLSLstd450SClamp, c->i32t, x, spv_i(M, mode == 1 ? 0 : -128), spv_i(M, mode == 1 ? 255 : 127)); r = VAL(SpvOpBitFieldInsert, u, r, VAL(SpvOpBitcast, u, x), UC(8 * k), UC(8)); } def(c, i, r); break; }
     case 222: { u32 all = arg_u(c, i, 2) & 1, x = VAL(SpvOpSelect, u, A(1), UC(1), UC(0)), r = x, sg = UC(SpvScopeSubgroup); spv_cap(M, SpvCapabilityGroupNonUniform); spv_cap(M, SpvCapabilityGroupNonUniformQuad); for (u32 k = 0; k < 3; k++) r = VAL(all ? SpvOpBitwiseAnd : SpvOpBitwiseOr, u, r, VAL(SpvOpGroupNonUniformQuadSwap, u, sg, x, UC(k))); def(c, i, to_bool(c, r)); break; }
-    case 67: case 225: { operand(c, i, 9); Ref r = ref(c, i->v[1], false); if (r.r->r.cls != RES_UAV || is_buf(r.r)) bail(c, "textureStore trên tài nguyên không hợp"); int d = r.r->r.dim; u32 im = img_load(c, &r); u32 co = icoord(c, i, 2, space_dims(d) + is_array(d), 0); u32 tx = texel(c, i, 5, img_scalar(c, r.r)); if (i->dx == 225) ST(SpvOpImageWrite, im, co, tx, SpvImageOperandsSampleMask, A(10)); else ST(SpvOpImageWrite, im, co, tx); break; }
+    case 67: case 225: { operand(c, i, 9); Ref r = ref(c, i->v[1], false); if (r.r->r.cls != RES_UAV || is_buf(r.r)) bail(c, "textureStore trên tài nguyên không hợp"); int d = r.r->r.dim; u32 im = img_load(c, &r); u32 co = icoord(c, i, 2, space_dims(d) + is_array(d), 0); u32 tx;
+        if (wide_image(r.r)) { u32 e[4], L = long_t(c, r.r); for (u32 k = 0; k < 2; k++) e[k] = undef(c, i->v[5 + k]) ? UC(0) : from_ty(c, i->v[5 + k], c->u32t); e[0] = VAL(SpvOpBitcast, L, vec_of(c, c->u32t, 2, e)); e[1] = e[2] = e[3] = e[0]; tx = vec_of(c, L, 4, e); }
+        else tx = texel(c, i, 5, img_scalar(c, r.r));
+        if (i->dx == 225) ST(SpvOpImageWrite, im, co, tx, SpvImageOperandsSampleMask, A(10)); else ST(SpvOpImageWrite, im, co, tx); break; }
     case 68: case 139: op_buffer_load(c, i); break;
     case 69: case 140: op_buffer_store(c, i); break;
     case 70: { bool dec = (i8)arg_u(c, i, 2) < 0; Ref r = ref(c, i->v[1], true); if (r.r->r.cls != RES_UAV) bail(c, "bộ đếm trên tài nguyên lạ"); u32 p; if (r.l.how == LOC_SET) p = VAL(SpvOpAccessChain, spv_ptr(M, SpvStorageClassStorageBuffer, u), r.ptr, UC(0), r.off ? r.off : UC(0)); else if (r.l.how == LOC_ADDR) p = word_ptr(c, &r, UC(0)); else bail(c, "bộ đếm nằm trong push constant");
@@ -1119,6 +1143,7 @@ static void emit_inst(C *c, const Inst *i) {
         if (in && (op == SpvOpUDiv || op == SpvOpUMod)) { u64 k; if (!idx_const(c, i->v[1], &k) || !k) { u32 z = VAL(SpvOpIEqual, c->boolt, y, const_num(c, i->ty, 0)); u32 d = VAL(SpvOpSelect, t, z, const_num(c, i->ty, 1), y); def(c, i, VAL(SpvOpSelect, t, z, const_num(c, i->ty, ~0ull), VAL(op, t, x, d))); break; } } // chia cho 0: Direct3D trả toàn bit 1
         u32 r = VAL(op, t, x, y); if (!in && !(i->flags & 1) && op != SpvOpFRem) SPV_DECO(M, r, SpvDecorationNoContraction); def(c, i, r); break; }
     case 3: {
+        if (i->sub == 11 && type_at(c, i->ty)->k == TY_PTR) break; // con trỏ: xem pointer
         u32 from = c->val[i->v[0]].ty, a = width(c, from), b = width(c, i->ty), x, t, st; if (!a || !b) bail(c, "ép kiểu con trỏ chưa hỗ trợ"); x = val(c, i->v[0]); t = sty(c, i->ty, 0); st = sty(c, from, 0); u32 r = x; bool w16 = a == 16 && c->native16;
         switch (i->sub) {
         case 0: if (b == 1) r = a == 64 ? VAL(SpvOpINotEqual, c->boolt, VAL(SpvOpBitwiseAnd, st, x, const_num(c, from, 1)), const_num(c, from, 0)) : to_bool(c, VAL(SpvOpBitwiseAnd, c->u32t, w16 ? VAL(SpvOpUConvert, c->u32t, x) : x, UC(1))); else if (st != t) r = VAL(SpvOpUConvert, t, x); break;

@@ -2331,6 +2331,7 @@ static void *box(Chunk *c, int n, size_t *size) { // ghép các đoạn thành h
     for (int i = 0; i < n; i++) { memcpy(o + 32 + 4 * i, &at, 4); memcpy(o + at, c[i].tag, 4); u32 l = (u32)c[i].b.n; memcpy(o + at + 4, &l, 4); if (l) memcpy(o + at + 8, c[i].b.s, l); at += 8 + l; }
     u32 h[4]; dxbc_sum(o, total, h); memcpy(o + 4, h, 16); *size = total; return o;
 }
+void dxbc_digest(const u8 *blob, size_t size, u32 *h); void dxbc_digest(const u8 *blob, size_t size, u32 *h) { dxbc_sum(blob, size, h); } // nt_d3d12.c ký và soát hộp DXBC
 static void align4(Buf *b) { while (b->n & 3) buf_put(b, "\xab", 1); }
 static void sig_chunk(Buf *b, Sig *s, int n, bool out, bool streams) {
     int k = 0; Sig **o = al(sizeof(Sig *) * (size_t)(n + 1)); for (int i = 0; i < n; i++) { if (s[i].spec >= 0 && !(out || s[i].spec == 35 || s[i].spec == 42 || s[i].spec == 11)) continue; if (!out && cc->kind == SH_CS) continue; o[k++] = &s[i]; }
