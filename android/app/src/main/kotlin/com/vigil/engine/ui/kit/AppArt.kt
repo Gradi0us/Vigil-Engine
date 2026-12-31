@@ -26,216 +26,310 @@ internal abstract class AppArt<P> {
 
     private fun dot(x: Int, y: Int, r: Int) = oval(x, y, r, r)
 
-    private fun lift(p: P, depth: Float = 3f) {
-        flat(p, 0x16071538, depth * 1.6f, depth * 1.4f)
-        flat(p, 0x30071538, depth * .7f, depth)
-        flat(p, 0x54071538, 0f, depth * .7f)
+    // Tán bóng bằng những nét đồng tâm, kể cả trên Canvas phần mềm.
+    private fun lift(p: P, depth: Float = 2f) {
+        flat(p, 0x0c061946, depth * 2f, depth)
+        flat(p, 0x18061946, depth, depth)
+        flat(p, 0x40061946, dy = depth * .85f)
     }
 
-    private fun rim(p: P, y: Int, end: Int, width: Float = 1.5f) =
-        shade(p, y, end, 0xfaffffff, 0x55ffffff, 0x18ffffff, 0x91ffffff, tilt = 5, stroke = width)
+    private fun rim(p: P, y: Int, end: Int, width: Float = 1.25f) =
+        shade(p, y, end, 0xeeffffff, 0x38ffffff, 0x00ffffff, 0x55ffffff, stroke = width)
 
-    fun draw(kind: AppIcon.Kind, dark: Boolean, full: Boolean) {
+    // Góc cong liên tục, tiếp tuyến chuyển dần từ cạnh thẳng sang đường chéo.
+    fun tile(top: Int, base: Int, dark: Boolean, content: (P) -> Unit) {
         val tile = path {
-            move(36f, 1f)
-            line(64f, 1f)
-            curve(90f, 1f, 99f, 10f, 99f, 36f)
-            line(99f, 64f)
-            curve(99f, 90f, 90f, 99f, 64f, 99f)
-            line(36f, 99f)
-            curve(10f, 99f, 1f, 90f, 1f, 64f)
-            line(1f, 36f)
-            curve(1f, 10f, 10f, 1f, 36f, 1f)
+            move(34f, 1f)
+            line(66f, 1f)
+            curve(79f, 1f, 87.5f, 1.5f, 93f, 7f)
+            curve(98.5f, 12.5f, 99f, 21f, 99f, 34f)
+            line(99f, 66f)
+            curve(99f, 79f, 98.5f, 87.5f, 93f, 93f)
+            curve(87.5f, 98.5f, 79f, 99f, 66f, 99f)
+            line(34f, 99f)
+            curve(21f, 99f, 12.5f, 98.5f, 7f, 93f)
+            curve(1.5f, 87.5f, 1f, 79f, 1f, 66f)
+            line(1f, 34f)
+            curve(1f, 21f, 1.5f, 12.5f, 7f, 7f)
+            curve(12.5f, 1.5f, 21f, 1f, 34f, 1f)
             close()
         }
-        shade(tile, 2, 96, kind.light.toLong(), kind.deep.toLong(), tilt = 12)
-        if (dark) flat(tile, 0x3706102b)
-        shade(tile, 0, 95, 0x62ffffff, 0x00ffffff, 0x000d0b36, 0x320d0b36, tilt = 10)
-        rim(tile, 0, 106, 1.35f)
-        when (kind) {
-            AppIcon.Kind.APPS -> apps()
-            AppIcon.Kind.FILES -> files()
-            AppIcon.Kind.LIBRARY -> pad()
-            AppIcon.Kind.SETTINGS -> gear()
-            AppIcon.Kind.WINDOWS -> widgets()
-            AppIcon.Kind.TRASH -> bin(full)
+        val fill = tileColors(top, base, dark)
+        paint(tile, fill, 50, 1, 50, 99, 0f, 0f)
+        content(tile)
+        shade(tile, 1, 99, 0x95ffffff, 0x00ffffff, 0x00ffffff, 0x00ffffff, 0x23ffffff, stroke = .9f)
+    }
+
+    private fun tileColors(top: Int, base: Int, dark: Boolean): IntArray {
+        fun tone(rgb: Int): Int {
+            if (!dark) return rgb
+            fun channel(shift: Int) = (((rgb ushr shift and 255) * 95 + 50) / 100) shl shift
+            return (255 shl 24) or channel(16) or channel(8) or channel(0)
         }
+        return intArrayOf(tone(top), tone(base))
+    }
+
+    fun draw(kind: AppIcon.Kind, dark: Boolean, full: Boolean) {
+        if (kind == AppIcon.Kind.TRASH) return bin(full, dark)
+        tile(kind.light, kind.deep, dark) {
+            when (kind) {
+                AppIcon.Kind.APPS -> apps()
+                AppIcon.Kind.FILES -> files()
+                AppIcon.Kind.LIBRARY -> pad(dark)
+                AppIcon.Kind.SETTINGS -> gear()
+                AppIcon.Kind.WINDOWS -> windows()
+                AppIcon.Kind.TRASH -> Unit
+            }
+        }
+    }
+
+    fun waves() {
+        shade(path {
+            move(0f, 32f)
+            curve(38f, 34f, 62f, 97f, 100f, 60f)
+            line(100f, 100f)
+            line(0f, 100f)
+            close()
+        }, 30, 95, 0x40ffffff, 0x00ffffff)
+        shade(path {
+            move(0f, 78f)
+            curve(53f, 91f, 64f, 37f, 100f, 34f)
+            line(100f, 100f)
+            line(0f, 100f)
+            close()
+        }, 32, 99, 0x40ffffff, 0x00183375)
     }
 
     private fun apps() {
-        fun jewel(x: Int, y: Int, a: Long, b: Long, c: Long) {
-            val block = rect(x, y, 28, 28, 9)
-            lift(block)
-            shade(block, y, y + 28, a, b, c)
-            rim(block, y, y + 28)
-            flat(rect(x + 6, y + 3, 15, 2, 1), 0x72ffffff)
+        fun cell(x: Int, y: Int, top: Long, bottom: Long) {
+            val block = rect(x, y, 20, 20, 6)
+            lift(block, 1.2f)
+            shade(block, y, y + 20, top, bottom)
+            rim(block, y, y + 20, .8f)
         }
-        jewel(18, 18, 0xfffff4b9, 0xffffb33c, 0xffff762c)
-        jewel(54, 18, 0xffc4f9ff, 0xff43dcff, 0xff3287fa)
-        jewel(18, 54, 0xffc2ffdd, 0xff45e8b6, 0xff00b995)
-        jewel(54, 54, 0xffffd9e4, 0xffff7899, 0xfff23570)
+        cell(14, 14, 0xffffb43c, 0xffff6915)
+        cell(40, 14, 0xffffe95a, 0xffffb800)
+        cell(66, 14, 0xff8af064, 0xff12bf58)
+        cell(14, 40, 0xff64adff, 0xff1261ff)
+        cell(40, 40, 0xffb989ff, 0xff7735f6)
+        cell(66, 40, 0xffff88ce, 0xffff2887)
+        cell(14, 66, 0xffff7366, 0xffff2339)
+        cell(40, 66, 0xff48ead1, 0xff00afa8)
+        cell(66, 66, 0xff65e4ff, 0xff009bfa)
     }
 
     private fun files() {
         val back = path {
-            move(16f, 69f)
-            line(16f, 28f)
-            curve(16f, 23f, 19f, 20f, 24f, 20f)
-            line(38f, 20f)
-            curve(45f, 20f, 46f, 29f, 53f, 29f)
-            line(76f, 29f)
-            curve(81f, 29f, 84f, 32f, 84f, 37f)
-            line(84f, 69f)
+            move(13f, 66f)
+            line(13f, 28f)
+            curve(13f, 21f, 16f, 18f, 23f, 18f)
+            line(36f, 18f)
+            curve(43f, 18f, 45f, 28f, 52f, 28f)
+            line(77f, 28f)
+            curve(84f, 28f, 87f, 31f, 87f, 38f)
+            line(87f, 66f)
             close()
         }
         lift(back)
-        shade(back, 20, 60, 0xffe1faff, 0xff51bdff, 0xff0870db)
-        rim(back, 20, 56)
-        flat(rect(23, 34, 54, 30, 4), 0xffb5d9ff)
-        flat(rect(20, 39, 60, 33, 4), 0xfff9ffff)
+        shade(back, 18, 43, 0xfffcffff, 0xffa8dfff, 0xff3786e8)
+        rim(back, 18, 44)
         val front = path {
-            move(13f, 51f)
-            curve(12f, 46f, 15f, 44f, 20f, 44f)
-            line(80f, 44f)
-            curve(85f, 44f, 88f, 46f, 87f, 51f)
-            line(83f, 72f)
-            curve(82f, 77f, 80f, 79f, 74f, 79f)
-            line(26f, 79f)
-            curve(20f, 79f, 18f, 77f, 17f, 72f)
+            move(12f, 46f)
+            curve(12f, 40f, 15f, 37f, 21f, 37f)
+            line(40f, 37f)
+            curve(46f, 37f, 47f, 33f, 53f, 33f)
+            line(79f, 33f)
+            curve(85f, 33f, 88f, 36f, 88f, 42f)
+            line(86f, 71f)
+            curve(85.5f, 78f, 82f, 81f, 75f, 81f)
+            line(25f, 81f)
+            curve(18f, 81f, 14.5f, 78f, 14f, 71f)
             close()
         }
-        lift(front)
-        shade(front, 44, 79, 0xffe6ffff, 0xff8be3ff, 0xff4eb6ff, 0xff77d2ff, tilt = 3)
-        rim(front, 44, 79, 2f)
-        flat(rect(24, 51, 19, 4, 2), 0x6b007bc4)
-        flat(rect(24, 52, 19, 3, 1), 0xccffffff)
+        lift(front, 2.6f)
+        shade(front, 33, 81, 0xffffffff, 0xffeafaff, 0xffa2dbff)
+        rim(front, 33, 81, 1.5f)
     }
 
-    private fun pad() {
-        for (x in listOf(23, 56)) flat(rect(x, 23, 21, 14, 6), 0xff353455)
+    private fun pad(dark: Boolean) {
         val body = path {
-            move(35f, 27f)
-            curve(45f, 27f, 55f, 27f, 65f, 27f)
-            curve(82f, 26f, 85f, 45f, 88f, 65f)
-            curve(90f, 80f, 78f, 83f, 69f, 73f)
-            line(60f, 63f)
-            line(40f, 63f)
+            move(34f, 24f)
+            line(66f, 24f)
+            curve(81f, 24f, 84f, 39f, 88.5f, 62f)
+            curve(92f, 79f, 79f, 84f, 69f, 73f)
+            line(61f, 64f)
+            curve(59f, 62f, 58f, 62f, 56f, 62f)
+            line(44f, 62f)
+            curve(42f, 62f, 41f, 62f, 39f, 64f)
             line(31f, 73f)
-            curve(22f, 83f, 10f, 80f, 12f, 65f)
-            curve(15f, 45f, 18f, 26f, 35f, 27f)
+            curve(21f, 84f, 8f, 79f, 11.5f, 62f)
+            curve(16f, 39f, 19f, 24f, 34f, 24f)
             close()
         }
-        lift(body)
-        shade(body, 27, 78, 0xffffffff, 0xfff3f2ff, 0xffb9bada, 0xff8e8fb8)
-        rim(body, 27, 78)
-        flat(rect(45, 32, 10, 3, 1), 0xfffa507f)
-        flat(rect(21, 41, 20, 7, 2), 0xff302d4a)
-        flat(rect(28, 35, 7, 19, 2), 0xff302d4a)
-        for (x in listOf(42, 58)) {
-            flat(dot(x, 56, 7), 0xff17172e)
-            shade(dot(x, 55, 5), 50, 60, 0xff777a9b, 0xff33334d)
-        }
-        fun key(x: Int, y: Int, color: Long) {
-            flat(dot(x, y + 1, 4), 0xff555171)
-            flat(dot(x, y, 4), color)
-            flat(dot(x - 1, y - 2, 1), 0xbaffffff)
-        }
-        key(69, 36, 0xffffae12)
-        key(77, 44, 0xffff3860)
-        key(61, 44, 0xff1286ff)
-        key(69, 52, 0xff14bd90)
+        lift(body, 2.5f)
+        shade(body, 24, 78, 0xffffffff, 0xfffffbff, 0xffe9deff)
+        rim(body, 24, 78)
+        val kind = AppIcon.Kind.LIBRARY
+        val fill = tileColors(kind.light, kind.deep, dark)
+        fun cut(p: P) = paint(p, fill, 50, 1, 50, 99, 0f, 0f)
+        cut(rect(21, 41, 23, 7, 2))
+        cut(rect(29, 33, 7, 23, 2))
+        cut(dot(68, 36, 4))
+        cut(dot(60, 44, 4))
+        cut(dot(76, 44, 4))
+        cut(dot(68, 52, 4))
     }
 
     private fun gear() {
-        val socket = dot(50, 50, 41)
-        shade(socket, 9, 91, 0xff21283a, 0xff556377, 0xffa9b5c7)
-        rim(socket, 85, 10)
+        val socket = dot(50, 50, 43)
+        lift(socket, 1.5f)
+        shade(socket, 7, 93, 0xff222733, 0xff404753, 0xff626d7c)
+        rim(socket, 93, 7)
         val wheel = path {
-            for (i in 0 until 12) {
-                fun point(deg: Int, radius: Float) {
-                    val a = Math.toRadians((i * 30 + deg).toDouble())
-                    val x = 50 + radius * cos(a).toFloat()
-                    val y = 49 + radius * sin(a).toFloat()
-                    if (i == 0 && deg == -10) move(x, y) else line(x, y)
+            val pitch = 2 * Math.PI / 28
+            for (i in 0 until 28) {
+                fun point(offset: Double, radius: Float, start: Boolean = false) {
+                    val angle = (i + offset) * pitch
+                    val x = 50 + radius * cos(angle).toFloat()
+                    val y = 50 + radius * sin(angle).toFloat()
+                    if (start) move(x, y) else line(x, y)
                 }
-                point(-10, 29f)
-                point(-6, 37f)
-                point(6, 37f)
-                point(10, 29f)
+                point(-.32, 36f, start = i == 0)
+                point(-.21, 41.5f)
+                point(.21, 41.5f)
+                point(.32, 36f)
             }
             close()
         }
-        lift(wheel)
-        flat(wheel, 0xff414d62, 1.5f, 2f)
-        shade(wheel, 14, 84, 0xffffffff, 0xffe8edf5, 0xffa6b4c8, 0xfffafcff, tilt = 11)
-        rim(wheel, 15, 82)
-        val well = dot(50, 49, 22)
-        shade(well, 27, 71, 0xff313949, 0xff657893, 0xffd2daea)
-        rim(well, 70, 26)
-        val hub = dot(50, 49, 15)
-        lift(hub, 2f)
-        shade(hub, 35, 63, 0xffffffff, 0xffb1c0d6, 0xfff3f6fd, tilt = 5)
-        rim(hub, 35, 64)
-        shade(dot(50, 49, 8), 41, 57, 0xff101c31, 0xff495976)
-    }
-
-    private fun widgets() {
-        val chart = rect(17, 17, 66, 40, 9)
-        lift(chart)
-        shade(chart, 17, 57, 0xff314473, 0xff142146)
-        rim(chart, 17, 57)
-        for ((i, h) in listOf(9, 18, 13, 24, 20, 27).withIndex()) {
-            shade(rect(24 + 9*i, 50 - h, 6, h, 2), 24, 50, 0xffbbfff6, 0xff24d9b3)
+        fun steel(p: P) {
+            flat(p, 0xff151b27, 1.5f, 1.4f)
+            shade(p, 12, 88, 0xffffffff, 0xffdbe2ed, 0xffa4aebd, 0xffedf2f9, tilt = 9)
+            rim(p, 11, 89, .85f)
         }
-        val calendar = rect(17, 63, 66, 19, 6)
-        lift(calendar, 2f)
-        shade(calendar, 63, 82, 0xffffffff, 0xffbee8f6)
-        flat(rect(24, 70, 23, 5, 2), 0xff2598a3)
-        val clock = dot(68, 64, 20)
-        lift(clock)
-        shade(clock, 44, 84, 0xffffffff, 0xffd6e9ff)
-        flat(clock, 0xff304467, 3f)
-        flat(path { move(68f, 52f); line(68f, 64f); line(77f, 68f) }, 0xff233553, 4f)
-        flat(dot(68, 64, 3), 0xffff7344)
+        steel(wheel)
+        val well = dot(50, 50, 29)
+        shade(well, 21, 79, 0xff161d2c, 0xff414a5b, 0xff687383)
+        rim(well, 79, 21)
+        val spokes = path {
+            for (i in 0 until 5) {
+                val a = i * 2 * Math.PI / 5
+                val dx = sin(a).toFloat()
+                val dy = -cos(a).toFloat()
+                // Đo dọc và ngang theo trục của từng nan.
+                fun edge(radius: Float, side: Float) =
+                    line(50 + radius * dx - side * dy, 50 + radius * dy + side * dx)
+                if (i == 0) move(46f, 40f) else edge(10f, -4f)
+                edge(31f, -3.5f)
+                edge(31f, 3.5f)
+                edge(10f, 4f)
+            }
+            close()
+        }
+        steel(spokes)
+        shade(dot(50, 50, 31), 19, 81, 0xfff8fbff, 0xff9daabb, 0xffe7edf8, stroke = 4f)
+        flat(dot(50, 50, 34), 0x9068788b, 1f)
+        steel(dot(50, 50, 14))
+        shade(dot(50, 50, 8), 42, 58, 0xff111824, 0xff4e5868)
+        rim(dot(50, 50, 8), 58, 42)
     }
 
-    private fun bin(full: Boolean) {
+    private fun windows() {
+        fun pane(x: Int, y: Int, base: Long) {
+            val panel = rect(x, y, 56, 44, 7)
+            lift(panel, 2f)
+            flat(panel, 0x39006680, 2f)
+            shade(panel, y, y + 44, 0xffffffff, base)
+            rim(panel, y, y + 44)
+        }
+        pane(32, 16, 0xff71d4da)
+        pane(22, 28, 0xffa0e7ea)
+        pane(12, 40, 0xffe1fbff)
+        flat(path { move(13f, 56f); line(67f, 56f) }, 0x3523798e, 1f)
+        flat(dot(20, 48, 3), 0xffff5348)
+        flat(dot(29, 48, 3), 0xffffb714)
+        flat(dot(38, 48, 3), 0xff24c85c)
+    }
+
+    private fun bin(full: Boolean, dark: Boolean) {
+        val mouth = oval(50, 16, 36, 11)
         val body = path {
-            move(21f, 29f)
-            line(79f, 29f)
-            line(73f, 78f)
-            curve(72f, 88f, 28f, 88f, 27f, 78f)
+            move(14f, 16f)
+            curve(14f, 30.5f, 86f, 30.5f, 86f, 16f)
+            line(77f, 87f)
+            curve(76f, 99f, 24f, 99f, 23f, 87f)
             close()
         }
-        lift(body)
-        shade(body, 28, 86, 0xff425372, 0xff728eb1, 0xffb4d6ea)
-        shade(oval(50, 29, 29, 9), 20, 38, 0xff23324d, 0xff637b9a)
+        flat(body, 0x59102440, 3.4f, 1f)
+        flat(mouth, 0x45102440, 4f)
+        shade(mouth, 5, 27, 0x9b172f4a, 0x606b94ad)
+        flat(mouth, if (dark) 0xeaffffff else 0xd9ffffff, 2.5f)
         if (full) {
+            val paper = path {
+                move(27f, 62f)
+                line(19f, 19f)
+                line(33f, 7f)
+                line(45f, 10f)
+                line(58f, 1f)
+                line(74f, 7f)
+                line(81f, 19f)
+                line(73f, 48f)
+                line(69f, 81f)
+                line(34f, 85f)
+                close()
+            }
+            flat(paper, 0x46142740, 1.8f)
+            shade(paper, 2, 82, 0xffffffff, 0xffe1ebf6, 0xffafbfd9)
             flat(path {
-                move(30f, 50f); line(19f, 21f); line(44f, 12f); line(62f, 45f); close()
-            }, 0xffffb85a)
+                move(19f, 19f)
+                line(41f, 24f)
+                line(33f, 7f)
+                line(53f, 17f)
+                line(58f, 1f)
+                line(65f, 22f)
+                line(81f, 19f)
+                line(59f, 46f)
+                line(47f, 33f)
+                line(27f, 62f)
+                close()
+            }, 0xffbbcbe2)
             flat(path {
-                move(39f, 47f); line(49f, 9f); line(75f, 16f); line(67f, 50f); close()
-            }, 0xffffffff)
-            flat(path { move(52f, 18f); line(67f, 22f); move(50f, 24f); line(62f, 27f) },
-                0xff74a5e9, 3f)
-            flat(path { move(26f, 34f); line(57f, 23f); line(67f, 56f); line(35f, 68f); close() },
-                0xffe9f5ff)
-            flat(path { move(38f, 56f); line(75f, 30f); line(68f, 74f); line(50f, 79f); close() },
-                0xfffdf5db)
+                move(24f, 42f)
+                line(45f, 49f)
+                line(58f, 32f)
+                line(75f, 41f)
+                line(71f, 71f)
+                line(57f, 76f)
+                line(47f, 67f)
+                line(30f, 75f)
+                close()
+            }, 0xfff9fcff)
+            flat(path {
+                move(30f, 75f)
+                line(45f, 49f)
+                line(57f, 76f)
+                line(60f, 58f)
+                line(75f, 41f)
+                line(71f, 71f)
+                line(57f, 76f)
+                line(47f, 67f)
+                close()
+            }, 0xffb0c3df)
         }
-        val glass = path {
-            move(21f, 29f)
-            curve(21f, 40f, 79f, 40f, 79f, 29f)
-            line(73f, 78f)
-            curve(72f, 88f, 28f, 88f, 27f, 78f)
-            close()
+        shade(body, 16, 96, 0xa0f2fcff, 0x588fbde4, 0x6097caf6, 0xdff7ffff)
+        paint(body, intArrayOf(0x7093c5df, 0x66ffffff, 0x00ffffff, 0x201e577d, 0x80ffffff.toInt()),
+            14, 50, 86, 50, 0f, 0f)
+        shade(oval(50, 87, 26, 7), 80, 94, 0x1d134f78, 0x57c2def1, 0xafffffff)
+        flat(body, 0xcfffffff, 1.6f)
+        for (i in -3..3) {
+            val stripe = path {
+                move(50f + 9 * i, 34f - i * i * .5f)
+                line(50f + 7 * i, 86f - i * i * .5f)
+            }
+            flat(stripe, if (i == -3 || i == 3) 0xcbffffff else 0x38ffffff, 2.6f)
         }
-        shade(glass, 33, 84, 0x9feaffff, 0x508fc6ff, 0xafecfdff)
-        rim(glass, 27, 83, 2f)
-        flat(path { move(30f, 41f); line(34f, 74f) }, 0xafffffff, 4f)
-        flat(path { move(71f, 42f); line(67f, 74f) }, 0x85ffffff, 2f)
-        if (!full) flat(oval(50, 29, 29, 9), 0xc0f0fbff, 2.5f)
-        flat(path { move(21f, 29f); curve(21f, 40f, 79f, 40f, 79f, 29f) }, 0xfff4fcff, 4f)
+        flat(path {
+            move(14f, 16f)
+            curve(14f, 30.5f, 86f, 30.5f, 86f, 16f)
+        }, 0xfff7fcff, 3.4f)
     }
 }
