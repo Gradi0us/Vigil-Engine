@@ -60,7 +60,7 @@ internal class MenuBand(
             if (left >= right) continue
             val start = (left * n).toInt()
             val end = minOf(n, (right * n).toInt() + 1)
-            val ink = AdaptiveInk.choose(samples.region(start, end, 1, samples.rows - 1), minimum, fixed = ink0)
+            val ink = AdaptiveInk.choose(samples.region(start, end, 1, samples.rows - 1), minimum, 3.2, ink0)
             applyInk(item, ink.foreground)
             stops.add(left)
             stops.add(right)
