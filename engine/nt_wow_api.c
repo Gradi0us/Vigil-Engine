@@ -589,7 +589,7 @@ S(beginthread) { u32 n = stack_reserve(); if (a[1] < n) a[1] = n; return false; 
 
 // nt_wow_seh.c
 #define X(n) bool wow_s_##n(Cpu *c, u32 *a, u64 *out);
-X(uncaught_old) X(processing) X(current_ctx) X(adjust_ptr) X(destruct) X(tail) X(node) X(RtlRaiseException) X(RtlRaiseStatus) X(NtRaise) X(NtContinue) X(BackTrace) X(AddVch) X(RemoveVch) X(setjmp3) X(local_unwind2) X(local_unwind4) X(global_unwind2) X(longjmp_unwind) X(longjmp_unwind4) X(cast) X(typeid) X(castvoid) X(ti_name) X(ti_compare) X(ti_hash) X(exc_dtor) X(exc_what)
+X(uncaught_old) X(processing) X(current_ctx) X(adjust_ptr) X(destruct) X(tail) X(node) X(RtlRaiseException) X(RtlRaiseStatus) X(NtRaise) X(NtContinue) X(AddVch) X(RemoveVch) X(setjmp3) X(local_unwind2) X(local_unwind4) X(global_unwind2) X(longjmp_unwind) X(longjmp_unwind4) X(cast) X(typeid) X(castvoid) X(ti_name) X(ti_compare) X(ti_hash) X(exc_dtor) X(exc_what)
 X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
 #undef X
 bool wow_s_X3DAudioCalculate(Cpu *c, u32 *a, u64 *out); bool wow_s_MFTEnumEx(Cpu *c, u32 *a, u64 *out); bool wow_s_MFTEnum2(Cpu *c, u32 *a, u64 *out); // nt_wow_com.c
@@ -653,7 +653,7 @@ const WowSpecial wow_specials[] = {
     { "__uncaught_exception", -1, wow_s_uncaught_old }, { "__processing_throw", -1, wow_s_processing }, { "__current_exception_context", -1, wow_s_current_ctx }, { "__AdjustPointer", -1, wow_s_adjust_ptr }, { "__DestructExceptionObject", -1, wow_s_destruct },
     { "vg_seh_node", -1, wow_s_node }, { "vg_raise_tail", -1, wow_s_tail }, { "vg_exc_dtor", 4, wow_s_exc_dtor }, { "vg_exc_what", 0, wow_s_exc_what },
     { "RtlRaiseException", 4, wow_s_RtlRaiseException }, { "RtlRaiseStatus", 4, wow_s_RtlRaiseStatus }, { "NtRaiseException", 12, wow_s_NtRaise }, { "ZwRaiseException", 12, wow_s_NtRaise }, { "NtContinue", 8, wow_s_NtContinue }, { "ZwContinue", 8, wow_s_NtContinue }, { "RtlRestoreContext", 8, wow_s_NtContinue },
-    { "RtlCaptureStackBackTrace", 16, wow_s_BackTrace }, { "CaptureStackBackTrace", 16, wow_s_BackTrace }, { "RtlSetUnhandledExceptionFilter", 4, wow_s_SetFilter },
+    { "RtlSetUnhandledExceptionFilter", 4, wow_s_SetFilter },
     { "RtlAddVectoredExceptionHandler", 8, wow_s_AddVeh }, { "RtlRemoveVectoredExceptionHandler", 4, wow_s_RemoveVeh }, { "AddVectoredContinueHandler", 8, wow_s_AddVch }, { "RtlAddVectoredContinueHandler", 8, wow_s_AddVch }, { "RemoveVectoredContinueHandler", 4, wow_s_RemoveVch }, { "RtlRemoveVectoredContinueHandler", 4, wow_s_RemoveVch },
     { "_local_unwind2", -1, wow_s_local_unwind2 }, { "_local_unwind4", -1, wow_s_local_unwind4 }, { "_global_unwind2", -1, wow_s_global_unwind2 }, { "_seh_longjmp_unwind", 4, wow_s_longjmp_unwind }, { "_seh_longjmp_unwind4", 4, wow_s_longjmp_unwind4 },
     { "__RTDynamicCast", -1, wow_s_cast }, { "__RTtypeid", -1, wow_s_typeid }, { "__RTCastToVoid", -1, wow_s_castvoid }, { "__std_type_info_name", -1, wow_s_ti_name }, { "__std_type_info_compare", -1, wow_s_ti_compare }, { "__std_type_info_hash", -1, wow_s_ti_hash },

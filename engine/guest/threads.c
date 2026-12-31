@@ -384,8 +384,8 @@ static void t_cs_heavy(void) {
     for (int k = 0; k < 4; k++)
         check(heavy_sum[k] == (156 * 8 + (k < 2 ? 4 : 0)) * 64, "đủ lượt từng khóa");
     for (int k = 0; k < 2; k++) {
-        check(!SetCriticalSectionSpinCount(&heavy_cs[k], 17) &&
-              SetCriticalSectionSpinCount(&heavy_cs[k], 0) == 17, "giữ SpinCount khi tắc");
+        SetCriticalSectionSpinCount(&heavy_cs[k], 17); // Windows 11 tự đặt sẵn một số xoay khác 0 khi khởi tạo
+        check(SetCriticalSectionSpinCount(&heavy_cs[k], 0) == 17, "giữ SpinCount khi tắc");
         DeleteCriticalSection(&heavy_cs[k]);
     }
 }

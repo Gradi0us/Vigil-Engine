@@ -195,7 +195,7 @@ bool wow_r_RtlCaptureContext(Cpu *c, u32 *a, u64 *out) { Ctx32 *o = PTR(Ctx32, a
 
 #define S(n) bool wow_s_##n(__attribute__((unused)) Cpu *c, __attribute__((unused)) u32 *a, __attribute__((unused)) u64 *out)
 #define X(n) S(n);
-X(uncaught_old) X(processing) X(current_ctx) X(adjust_ptr) X(destruct) X(tail) X(RtlRaiseException) X(RtlRaiseStatus) X(NtRaise) X(NtContinue) X(BackTrace) X(AddVch) X(RemoveVch) X(setjmp3) X(local_unwind2) X(local_unwind4) X(global_unwind2) X(longjmp_unwind) X(longjmp_unwind4) X(cast) X(typeid) X(castvoid) X(ti_name) X(ti_compare) X(ti_hash) X(exc_dtor) X(exc_what)
+X(uncaught_old) X(processing) X(current_ctx) X(adjust_ptr) X(destruct) X(tail) X(RtlRaiseException) X(RtlRaiseStatus) X(NtRaise) X(NtContinue) X(AddVch) X(RemoveVch) X(setjmp3) X(local_unwind2) X(local_unwind4) X(global_unwind2) X(longjmp_unwind) X(longjmp_unwind4) X(cast) X(typeid) X(castvoid) X(ti_name) X(ti_compare) X(ti_hash) X(exc_dtor) X(exc_what)
 X(RaiseException) X(SetFilter) X(CallFilter) X(RtlUnwind) X(AddVeh) X(RemoveVeh) X(setjmp) X(longjmp) X(handler3) X(handler4) X(cxx3) X(cxxthrow) X(current) X(uncaught) X(excopy) X(exfree)
 #undef X
 #define RET(v) do { *out = (u64)(v); return true; } while (0)
@@ -239,18 +239,6 @@ S(NtContinue) { // cả RtlRestoreContext: chỉ nhận phần mà ContextFlags 
     now.flags = x->flags & ~0x20u;
     if ((x->flags & 0x20) == 0x20) { now.flags |= 0x20; memcpy(now.ext, x->ext, sizeof now.ext); }
     ctx_go(c, &now);
-}
-S(BackTrace) { // (bỏ qua, số khung, mảng, *mã băm): đi theo chuỗi ebp
-    u32 skip = a[0], n = a[1], got = 0, hash = 0, bp = (u32)c->r[RBP], ip = a[-1]; u32 *to = PTR(u32, a[2]);
-    while (wow_module_at(ip)) {
-        if (skip) skip--; else { if (got == n) break; to[got++] = ip; hash += ip; }
-        if (!frame_ok(bp)) break;
-        u32 up = PTR(u32, bp)[0]; ip = PTR(u32, bp)[1];
-        if (up <= bp) break;
-        bp = up;
-    }
-    if (a[3]) *PTR(u32, a[3]) = hash;
-    RET(got);
 }
 S(SetFilter) { RET(atomic_exchange(&filter, a[0])); }
 S(CallFilter) { RET(last_chance(c, a[0])); }

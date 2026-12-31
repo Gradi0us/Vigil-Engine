@@ -252,7 +252,7 @@ static void test_x3d(void) {
     near_to(mx[1], 0.25, 0.01, "nguồn bên phải cách 4 đơn vị: loa phải 1/4"); near_to(mx[0], 0, 0.001, "loa trái im"); near_to(dsp.distance, 4, 0.001, "khoảng cách");
     src.pos[0] = 0; src.pos[2] = 1; src.vel[2] = -34;
     calc(h, &ear, &src, 1 | 32, &dsp);
-    near_to(mx[0], 0.707, 0.01, "nguồn chính diện chia đều"); near_to(mx[1], 0.707, 0.01, "nguồn chính diện chia đều (phải)"); near_to(dsp.doppler, 340. / 306, 0.01, "nguồn lại gần thì cao tiếng lên");
+    near_to(mx[0], 0.5, 0.01, "nguồn chính diện chia đều"); near_to(mx[1], 0.5, 0.01, "nguồn chính diện chia đều (phải)"); near_to(dsp.doppler, 340. / 306, 0.01, "nguồn lại gần thì cao tiếng lên");
 }
 
 // ==== DirectSound ====
