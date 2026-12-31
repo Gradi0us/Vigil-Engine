@@ -114,7 +114,7 @@ internal class SettingsActions(private val host: SettingsView) {
             for ((installed, items) in rows.groupBy { it.installed }) {
                 val group = Group(c)
                 group.header = if (installed) t("Đã cài", "Installed") else t("Có thể cài", "Available")
-                list.addView(group, MATCH, WRAP)
+                list.addGroup(group)
                 for (state in items) {
                     val p = state.item
                     val row = Row(c)

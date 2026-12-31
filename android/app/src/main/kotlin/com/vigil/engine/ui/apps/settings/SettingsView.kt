@@ -43,6 +43,7 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
     private lateinit var content: FrameLayout
     private var scroll: ScrollView? = null
     private var results = emptyList<Setting>()
+    private var deviceCard: DeviceCard? = null
     private val sides = mutableListOf<Sidebar>()
     internal var titleChanged: (() -> Unit)? = null
     internal var install: MoiTruong.Job? = null
@@ -60,17 +61,16 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
         val body = LinearLayout(c)
         val side = column()
         side.setBackgroundColor(colors.sidebar)
-        side.setPadding(0, px(Dim.TITLE - Dim.LIGHT_GAP / 2), 0, 0)
+        side.setPadding(0, px(Dim.HIT), 0, 0)
         search = SearchField(c, t("Tìm kiếm", "Search"))
         search.input.contentDescription = t("Tìm cài đặt", "Search settings")
-        search.input.imeOptions = search.input.imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
         search.input.setOnEditorActionListener { _, _, _ ->
             results.firstOrNull()?.let { openResult(it) }
             true
         }
         search.onQuery = { query = it.trim(); sidebar() }
         side.addView(search, LinearLayout.LayoutParams(MATCH, WRAP).apply {
-            marginStart = px(Dim.LIGHT_GAP)
+            marginStart = px(Dim.GAP)
             marginEnd = marginStart
         })
         entries = column()
@@ -80,11 +80,11 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
         }
         side.addView(navigation, LinearLayout.LayoutParams(MATCH, 0, 1f))
         body.addView(side, px(Dim.SIDEBAR), MATCH)
-        body.addView(View(c).apply { setBackgroundColor(colors.line) }, maxOf(1, px(.5f)), MATCH)
+        body.addView(View(c).apply { setBackgroundColor(colors.line) }, maxOf(1, px(Dim.HAIRLINE)), MATCH)
         val right = column().apply { setBackgroundColor(colors.window) }
-        toolbar = Toolbar(c).apply { setPadding(px(Dim.LIGHT_GAP), 0, px(Dim.LIGHT_GAP), 0) }
+        toolbar = Toolbar(c).apply { setPadding(px(Dim.GAP), 0, px(Dim.GAP), 0) }
         right.addView(toolbar, MATCH, px(Dim.TITLE))
-        right.addView(View(c).apply { setBackgroundColor(colors.line) }, MATCH, maxOf(1, px(.5f)))
+        right.addView(View(c).apply { setBackgroundColor(colors.line) }, MATCH, maxOf(1, px(Dim.HAIRLINE)))
         content = FrameLayout(c)
         right.addView(content, LinearLayout.LayoutParams(MATCH, 0, 1f))
         body.addView(right, LinearLayout.LayoutParams(0, MATCH, 1f))
@@ -98,6 +98,7 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
 
     private fun sidebar() {
         sides.clear()
+        deviceCard = null
         entries.removeAllViews()
         val state = data.state()
         val c = context
@@ -116,22 +117,26 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
             navigation.scrollTo(0, 0)
             return
         }
-        if (!editing) entries.addView(Row(c).apply {
-            title = Section.PC.label.text()
-            note = t("Windows 10", "Windows 10")
-            icon = Icon.MONITOR
-            onClick = { visit(Page(Section.PC)) }
-        }, MATCH, WRAP)
-        val sections = Section.entries.filter { section -> section != Section.PC &&
-            spec.rows.any { it.section == section && state.allows(it) } }
+        if (!editing) {
+            val card = DeviceCard(c) { visit(Page(Section.PC)) }
+            deviceCard = card
+            entries.addView(card, LinearLayout.LayoutParams(MATCH, px(Dim.ROW)).apply {
+                marginStart = px(Dim.GAP)
+                marginEnd = marginStart
+            })
+            deviceCard?.isSelected = page.section == Section.PC
+        }
+        val available = spec.visible(state).mapTo(mutableSetOf()) { it.section }
+        val sections = Section.entries.filter { it != Section.PC && it in available }
         for ((block, list) in sections.groupBy { it.block }) {
-            if (block > 1) entries.addView(divider(c), LinearLayout.LayoutParams(MATCH, maxOf(1, px(.5f))).apply {
+            if (block > 1) entries.addView(divider(c), LinearLayout.LayoutParams(MATCH, maxOf(1, px(Dim.HAIRLINE))).apply {
                 marginStart = px(Dim.ROW_PAD)
                 marginEnd = marginStart
             })
             val side = Sidebar(c)
-            side.background = null
-            side.setPadding(px(Dim.LIGHT_GAP), px(Dim.LIGHT_GAP/2), px(Dim.LIGHT_GAP), px(Dim.LIGHT_GAP/2))
+            side.plain = false
+            side.setSurface(null)
+            side.setPadding(px(Dim.GAP), px(Dim.SPACE), px(Dim.GAP), px(Dim.SPACE))
             side.items = list.map { it.item(Ui.dark(c)) }
             side.selected = page.section.name
             side.onSelect = { visit(Page(Section.valueOf(it))) }
@@ -190,12 +195,13 @@ class SettingsView(context: Context, internal val spec: SettingsSpec, internal v
         toolbar.subtitle = scope.game?.nameWithoutExtension.orEmpty()
         toolbar.back = if (cursor > 0) ({ move(-1) }) else null
         toolbar.forward = if (cursor < history.lastIndex) ({ move(1) }) else null
+        deviceCard?.isSelected = page.section == Section.PC
         for (side in sides) side.selected = page.section.name
         val list = column()
-        val pad = px(Dim.ROW_PAD)
-        list.setPadding(pad + px(Dim.LIGHT_GAP/2), pad, pad + px(Dim.LIGHT_GAP/2), pad)
+        val pad = px(Dim.GROUP_GAP)
+        list.setPadding(pad, pad, pad, pad)
         val panel = SettingsPage(this, list)
-        val active = spec.rows.filter { it.section == page.section && it.parent == page.child && state.allows(it) }
+        val active = spec.visible(state).filter { it.section == page.section && it.parent == page.child }
         val next = ScrollView(context).apply {
             isVerticalScrollBarEnabled = false
             addView(list, MATCH, WRAP)

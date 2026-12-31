@@ -80,7 +80,7 @@ internal class SettingsData(private val c: Context, val game: File?) {
         val k = row.key ?: return slot
         return when (k) {
             "language" -> Store.language(c)
-            "diagnostics-enabled" -> diagnostics
+            "diagnostics-enabled" -> diagnostics.takeIf { PerformanceReports.available(c) }
             "screen" -> if (game != null) profile?.size ?: "inherit" else Store.base(c)
             "frame" -> Store.frame(c)
             "metric" -> Store.metricMode(c)

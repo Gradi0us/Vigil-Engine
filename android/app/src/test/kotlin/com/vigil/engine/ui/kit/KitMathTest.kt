@@ -1,9 +1,49 @@
 package com.vigil.engine.ui.kit
 
+import com.vigil.engine.ui.apps.settings.Section
+import com.vigil.engine.ui.theme.Dim
+import com.vigil.engine.ui.theme.Type
+import java.io.File
+import kotlin.math.roundToInt
+import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class KitMathTest {
+    @Test fun sidebarAndCardShareColumns() {
+        fun px(dp: Float) = (dp * 3.5f).roundToInt()
+        val rowLeft = 2 * px(Dim.GAP)
+        val cardLeft = px(Dim.GAP) + px(Dim.CARD_PAD)
+        assertEquals(98, rowLeft + px(Dim.SIDE_ICON) / 2)
+        assertEquals(98, cardLeft + px(Dim.LOGO) / 2)
+        assertEquals(168, rowLeft + px(Dim.SIDE_ICON) + px(Dim.GAP))
+        assertEquals(168, cardLeft + px(Dim.LOGO) + px(Dim.CARD_PAD))
+        assertEquals(126, px(Dim.HIT) - 2 * px(Dim.SIDE_INSET))
+        assertEquals(112, px(Dim.HIT) - 2 * px(Dim.CONTROL_INSET))
+        assertEquals(105, px(Dim.HIT - 2 * Dim.NAV_INSET))
+        assertEquals(21, px(Dim.SEARCH_START - Dim.GAP - Dim.SEARCH_ICON))
+    }
+
+    @Test fun settingsLabelsFitAtDefaultScale() {
+        val file = generateSequence(File("").absoluteFile) { it.parentFile }
+            .map { it.resolve("android/app/src/main/res/font/vigil_ui.ttf") }.first { it.isFile }
+        // android.jar hides java.awt at compile time; the test JVM still has it.
+        val fontClass = Class.forName("java.awt.Font")
+        val contextClass = Class.forName("java.awt.font.FontRenderContext")
+        val base = fontClass.getMethod("createFont", Int::class.java, File::class.java).invoke(null, 0, file)
+        val font = fontClass.getMethod("deriveFont", Float::class.java).invoke(base, Type.BODY * 3.5f)
+        val context = contextClass.getConstructor(Class.forName("java.awt.geom.AffineTransform"), Boolean::class.java, Boolean::class.java)
+            .newInstance(null, true, true)
+        val canDisplay = fontClass.getMethod("canDisplayUpTo", String::class.java)
+        val bounds = fontClass.getMethod("getStringBounds", String::class.java, contextClass)
+        val width = Class.forName("java.awt.geom.RectangularShape").getMethod("getWidth")
+        val available = (Dim.SIDEBAR - 5 * Dim.GAP - Dim.SIDE_ICON) * 3.5f
+        for (section in Section.entries) for (text in listOf(section.label.vi, section.label.en)) {
+            assertEquals(text, -1, canDisplay.invoke(font, text))
+            assertTrue(text, (width.invoke(bounds.invoke(font, text, context)) as Double) <= available)
+        }
+    }
+
     @Test fun continuousAndStepped() {
         assertEquals(.123f, quantize(.123f, 0), 0f)
         assertEquals(.25f, quantize(.13f, 4), 0f)

@@ -2,6 +2,7 @@ package com.vigil.engine.ui.apps.settings
 
 import com.vigil.engine.Look
 import com.vigil.engine.ui.kit.AppIcon
+import com.vigil.engine.ui.theme.Dim
 import com.vigil.engine.ui.shell.VigilApp
 import com.vigil.engine.ui.shell.WindowHost
 import java.io.File
@@ -19,8 +20,8 @@ class SettingsApp(private val scope: SettingsScope) : VigilApp {
     override val id = "settings"
     override val name get() = Look.t("Cài đặt", "Settings")
     override val icon = AppIcon.Kind.SETTINGS
-    override val width = 700
-    override val height = 326
+    override val width = Dim.SETTINGS_WIDTH
+    override val height = Dim.SETTINGS_HEIGHT
     private var content: SettingsView? = null
     override fun view(host: WindowHost): SettingsView {
         closed()

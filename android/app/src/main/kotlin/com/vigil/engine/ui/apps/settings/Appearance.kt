@@ -18,13 +18,13 @@ internal class ModeTile(c: Context, private val mode: String, selected: Boolean)
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val area = Rect()
     private val r = Ui.dp(c, Dim.CONTROL_R)
-    private val gap = Ui.dp(c, Dim.LIGHT_GAP / 2)
-    private val border = Ui.dp(c, 2)
+    private val gap = Ui.dp(c, Dim.SPACE)
+    private val border = Ui.dp(c, Dim.STROKE)
     private val light = Accent.GRAPHITE
     var image: Bitmap? = null
         set(value) { field = value; invalidate() }
     init {
-        background = rounded(theme.fill)
+        setSurface(rounded(theme.fill))
         clipToOutline = true
         isSelected = selected
     }
@@ -80,7 +80,7 @@ internal fun modePicker(c: Context, row: Setting, current: Any?, tiles: MutableL
                 addView(label(c, Type.BODY, 500).apply {
                     text = name
                     gravity = Gravity.CENTER
-                    setPadding(0, px(Dim.LIGHT_GAP / 2), 0, 0)
+                    setPadding(0, px(Dim.SPACE), 0, 0)
                 }, MATCH, WRAP)
                 setOnClickListener { if (!selected) pick(option.value) }
             }
@@ -92,7 +92,7 @@ private class Dot(c: Context, color: Int, selected: Boolean, name: String) : Vie
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
     private val check = Ui.colors(c).onAccent
     private val radius = Ui.dp(c, Dim.ROW_PAD)
-    private val stroke = Ui.dp(c, 2)
+    private val stroke = Ui.dp(c, Dim.STROKE)
     init {
         interactive(name)
         buttonRole(android.widget.RadioButton::class.java.name)

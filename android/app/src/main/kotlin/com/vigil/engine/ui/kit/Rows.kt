@@ -16,17 +16,19 @@ internal class Emblem(c: Context, val symbol: Icon, private val plate: Int? = nu
     private val col = Ui.colors(c)
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val d = resources.displayMetrics.density
+    var tint = col.accent
+        set(value) { field = value; invalidate() }
     init { importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO }
     override fun onDraw(canvas: Canvas) {
         val x = width / 2f
         val y = height / 2f
-        val r = 12*d
+        val r = Dim.SIDE_ICON * d / 2
         if (plate != null) {
             p.color = plate
             val curve = Dim.CONTROL_R*d
             canvas.drawRoundRect(x-r, y-r, x+r, y+r, curve, curve, p)
         }
-        symbol.draw(canvas, x, y, if (plate == null) 21*d else 18*d, if (plate == null) col.accent else col.onAccent)
+        symbol.draw(canvas, x, y, if (plate == null) Dim.GLYPH*d else Dim.PLATE_GLYPH*d, if (plate == null) tint else col.onAccent)
     }
 }
 
@@ -60,7 +62,7 @@ class Row(c: Context) : KitLine(c) {
         set(v) {
             field = v
             leading.removeAllViews()
-            if (v != null) leading.addView(Emblem(context, v), px(24), px(24))
+            if (v != null) leading.addView(Emblem(context, v), px(Dim.SIDE_ICON), px(Dim.SIDE_ICON))
             leading.visibility = if (v == null) GONE else VISIBLE
         }
     @get:JvmName("getRightView")
@@ -137,12 +139,11 @@ class Row(c: Context) : KitLine(c) {
         resize.snap(1f)
         minimumHeight = px(Dim.ROW)
         setPadding(pad, 0, pad, 0)
-        addView(leading, px(34), px(24))
+        addView(leading, px(Dim.SIDE_ICON + Dim.GAP), px(Dim.SIDE_ICON))
         val text = LinearLayout(c).apply {
             orientation = VERTICAL
-            setPadding(0, px(7), px(8), px(7))
+            setPadding(0, px(Dim.SPACE), px(Dim.GAP), px(Dim.SPACE))
             addView(name)
-            detail.setPadding(0, px(3), 0, 0)
             addView(detail)
         }
         addView(text, LayoutParams(0, WRAP, 1f))
@@ -160,7 +161,7 @@ class Group(c: Context) : KitLine(c) {
     private val col = Ui.colors(c)
     private val heading = label(c, Type.SECTION, 600, col.text2)
     private val tail = label(c, Type.NOTE, 400, col.text2)
-    private val line = Paint().apply { color = col.line; strokeWidth = maxOf(1f, Ui.dp(c, .5f)) }
+    private val line = Paint().apply { color = col.line; strokeWidth = maxOf(1f, Ui.dp(c, Dim.HAIRLINE)) }
     private val rows = object : KitLine(c) {
         override fun dispatchDraw(canvas: Canvas) {
             super.dispatchDraw(canvas)
@@ -180,11 +181,11 @@ class Group(c: Context) : KitLine(c) {
     init {
         orientation = VERTICAL
         val pad = px(Dim.ROW_PAD)
-        heading.setPadding(pad, pad, pad, px(6))
+        heading.setPadding(pad, 0, pad, px(Dim.GAP))
         heading.isAccessibilityHeading = true
-        tail.setPadding(pad, px(6), pad, pad)
+        tail.setPadding(pad, px(Dim.GAP), pad, 0)
         rows.orientation = VERTICAL
-        rows.background = rounded(col.group, Dim.GROUP_R)
+        rows.setSurface(rounded(col.group, Dim.GROUP_R))
         rows.clipToOutline = true
         addView(heading, MATCH, WRAP)
         addView(rows, MATCH, WRAP)

@@ -7,6 +7,12 @@ import com.vigil.engine.Look.t
 import com.vigil.engine.ui.kit.*
 import com.vigil.engine.ui.theme.*
 
+internal fun LinearLayout.addGroup(group: Group) {
+    addView(group, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+        if (childCount > 0) topMargin = px(Dim.GROUP_GAP)
+    })
+}
+
 internal class SettingsPage(private val host: SettingsView, private val list: LinearLayout) {
     private val c = host.context
     private val data = host.data
@@ -21,7 +27,7 @@ internal class SettingsPage(private val host: SettingsView, private val list: Li
             val group = Group(c)
             group.header = heading.text()
             for (item in items) group.add(make(item))
-            list.addView(group, MATCH, WRAP)
+            list.addGroup(group)
         }
         when (rows.firstOrNull()?.section) {
             Section.PC -> host.load({ about(c) }) { values -> values.forEach { (key, text) -> note(key, text) } }
@@ -51,11 +57,11 @@ internal class SettingsPage(private val host: SettingsView, private val list: Li
 
     private fun appearance(rows: List<Setting>) {
         val box = host.column()
-        box.background = box.rounded(Ui.colors(c).group, Dim.GROUP_R)
+        box.setSurface(box.rounded(Ui.colors(c).group, Dim.GROUP_R))
         box.clipToOutline = true
         list.addView(box, MATCH, WRAP)
         for (item in rows) {
-            if (box.childCount > 0) box.addView(divider(c), LinearLayout.LayoutParams(MATCH, maxOf(1, px(.5f))).apply {
+            if (box.childCount > 0) box.addView(divider(c), LinearLayout.LayoutParams(MATCH, maxOf(1, px(Dim.HAIRLINE))).apply {
                 marginStart = px(Dim.ROW_PAD)
                 marginEnd = marginStart
             })

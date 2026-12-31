@@ -30,7 +30,7 @@ class Stepper(c: Context) : KitLine(c) {
             more.isEnabled = isEnabled && field < max
         }
     init {
-        background = rounded(Ui.colors(c).fill)
+        setSurface(rounded(Ui.colors(c).fill))
         number.minimumWidth = px(Dim.HIT)
         number.gravity = Gravity.CENTER
         number.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
@@ -66,7 +66,7 @@ open class Check(c: Context, text: String = Look.t("Chọn", "Select"), private 
         Ui.style(this)
         this.text = text
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(px(Dim.HIT), px(4), px(6), px(4))
+        setPadding(px(Dim.HIT), px(Dim.SPACE), px(Dim.GAP), px(Dim.SPACE))
         interactive(text)
         buttonRole(if (radio) android.widget.RadioButton::class.java.name else android.widget.CheckBox::class.java.name)
         setOnClickListener {
@@ -75,18 +75,18 @@ open class Check(c: Context, text: String = Look.t("Chọn", "Select"), private 
     }
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val x = 20*d
+        val x = Dim.HIT*d/2
         val y = height / 2f
-        val r = 9*d
-        val k = if (radio) r else Dim.inner(Dim.CONTROL_R, 2f)*d
+        val r = Dim.PLATE_GLYPH*d/2
+        val k = if (radio) r else Dim.inner(Dim.CONTROL_R, Dim.STROKE)*d
         pen.style = if (checked) Paint.Style.FILL else Paint.Style.STROKE
-        pen.strokeWidth = 1.5f*d
+        pen.strokeWidth = Dim.CHECK_STROKE*d
         pen.color = if (checked) col.accent else col.text2
         canvas.drawRoundRect(x-r, y-r, x+r, y+r, k, k, pen)
         if (checked) {
             pen.color = col.onAccent
-            if (radio) canvas.drawCircle(x, y, 4*d, pen)
-            else Icon.CHECK.draw(canvas, x, y, 17*d, col.onAccent)
+            if (radio) canvas.drawCircle(x, y, Dim.SPACE*d, pen)
+            else Icon.CHECK.draw(canvas, x, y, Dim.PLATE_GLYPH*d, col.onAccent)
         }
     }
     override fun setEnabled(enabled: Boolean) {
@@ -101,7 +101,7 @@ class Progress(c: Context, val ring: Boolean = false) : View(c) {
     private val col = Ui.colors(c)
     private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         strokeCap = Paint.Cap.ROUND
-        strokeWidth = Ui.dp(c, 4)
+        strokeWidth = Ui.dp(c, Dim.SPACE)
         style = Paint.Style.STROKE
     }
     private var shown = 0f

@@ -46,6 +46,25 @@ class Palette(
 
 /** Cỡ và khoảng cách, đơn vị dp. */
 object Dim {
+    const val SETTINGS_WIDTH = 700
+    const val SETTINGS_HEIGHT = 326
+    const val SPACE = 4f
+    const val GAP = 2 * SPACE
+    const val GROUP_GAP = 4 * SPACE
+    const val HAIRLINE = .5f
+    const val FOCUS = 1f
+    const val STROKE = 2f
+    const val SIDE_ICON = 24f
+    const val GLYPH = 20f
+    const val PLATE_GLYPH = 18f
+    const val LOGO = 32f
+    const val SEARCH_ICON = 16f
+    const val SEARCH_GAP = 6f
+    const val CONTROL = 32f
+    const val NAV = 30f
+    const val CHECK_STROKE = 1.5f
+    const val KNOB = 20f
+    const val SLIDER_END = KNOB / 2 + SPACE
     const val MENU_BAR = 28f; const val MENU_BAR_HIT = 40f
     const val TITLE = 44f                 // thanh công cụ cửa sổ
     const val LIGHT = 13f; const val LIGHT_GAP = 8f   // ba nút cửa sổ
@@ -54,12 +73,17 @@ object Dim {
     const val WINDOW_R = 16f; const val GROUP_R = 11f; const val CONTROL_R = 7f; const val MENU_R = 12f; const val DOCK_R = 22f
     const val DOCK_ICON = 46f; const val DOCK_CELL = 52f
     const val HIT = 40f
+    const val SEARCH_START = GAP + SEARCH_ICON + SEARCH_GAP
+    const val CARD_PAD = GAP - (LOGO - SIDE_ICON) / 2
+    const val CONTROL_INSET = (HIT - CONTROL) / 2
+    const val SIDE_INSET = (HIT - SIDE_ROW) / 2
+    const val NAV_INSET = (HIT - NAV) / 2
     /** Góc đồng tâm: góc con = góc cha trừ khoảng đệm. */
     fun inner(parent: Float, pad: Float) = (parent - pad).coerceAtLeast(4f)
 }
 
 /** Cỡ chữ, đơn vị sp. */
-object Type { const val TITLE = 20f; const val HEAD = 15f; const val BODY = 13.5f; const val NOTE = 11.5f; const val SECTION = 12f }
+object Type { const val TITLE = 20f; const val HEAD = 15f; const val BODY = 13f; const val NOTE = 11f; const val SECTION = 12f }
 
 object Ui {
     const val MODE = "ui.mode"            // auto | light | dark
@@ -118,7 +142,8 @@ object Ui {
         } catch (_: java.io.IOException) { null } ?: Typeface.create("sans-serif", if (weight >= 600) Typeface.BOLD else Typeface.NORMAL)
     }
     fun style(v: TextView, size: Float = Type.BODY, weight: Int = 400, color: Int = colors(v.context).text) = v.apply {
-        typeface = face(context, weight); textSize = size; setTextColor(color); includeFontPadding = false
+        // Dấu kép của Inter (Ấ, Ổ, Ễ) vượt ascent của dòng chữ.
+        typeface = face(context, weight); textSize = size; setTextColor(color); includeFontPadding = true
         letterSpacing = if (size >= 18f) -.015f else -.005f
     }
     fun dp(c: Context, v: Number) = v.toFloat() * c.resources.displayMetrics.density

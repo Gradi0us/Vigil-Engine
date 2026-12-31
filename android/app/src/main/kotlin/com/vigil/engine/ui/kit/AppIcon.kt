@@ -2,135 +2,141 @@ package com.vigil.engine.ui.kit
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 
-/** Dựng trước ở cỡ đích (px), giữ bitmap ở nơi sử dụng. */
+/** Dựng ở cỡ đích, không tạo hình hay đổ bóng lại khi Dock phóng to. */
 object AppIcon {
     enum class Kind(val light: Int, val deep: Int) {
-        APPS(0xfffdfdff.toInt(), 0xffbbcde4.toInt()),
-        FILES(0xff77ddff.toInt(), 0xff1961d6.toInt()),
-        LIBRARY(0xff67ebbf.toInt(), 0xff007063.toInt()),
-        SETTINGS(0xffccd9ea.toInt(), 0xff485569.toInt()),
-        TRASH(0xfff7fafc.toInt(), 0xffacc0db.toInt()),
-        WINDOWS(0xffbaaaff.toInt(), 0xff5537bc.toInt())
+        APPS(0xffbd72e5.toInt(), 0xff8131bc.toInt()),
+        FILES(0xff58acff.toInt(), 0xff0968e6.toInt()),
+        LIBRARY(0xfff671a6.toInt(), 0xffcc2869.toInt()),
+        SETTINGS(0xffa8adb6.toInt(), 0xff555b66.toInt()),
+        TRASH(0xffa9aeb9.toInt(), 0xff616774.toInt()),
+        WINDOWS(0xff50bdad.toInt(), 0xff087d70.toInt())
     }
 
-    private fun tile(size: Int, kind: Kind, dark: Boolean, draw: Canvas.(Paint) -> Unit): Bitmap {
+    private fun tile(size: Int, kind: Kind?, dark: Boolean, draw: Canvas.(Paint) -> Unit): Bitmap {
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
         canvas.scale(size / 100f, size / 100f)
         val shape = Path().apply {
-            moveTo(50f, 0f)
-            cubicTo(94f, 0f, 100f, 6f, 100f, 50f)
-            cubicTo(100f, 94f, 94f, 100f, 50f, 100f)
-            cubicTo(6f, 100f, 0f, 94f, 0f, 50f)
-            cubicTo(0f, 6f, 6f, 0f, 50f, 0f)
+            moveTo(50f, 1f)
+            lineTo(64f, 1f)
+            cubicTo(90f, 1f, 99f, 10f, 99f, 36f)
+            lineTo(99f, 64f)
+            cubicTo(99f, 90f, 90f, 99f, 64f, 99f)
+            lineTo(36f, 99f)
+            cubicTo(10f, 99f, 1f, 90f, 1f, 64f)
+            lineTo(1f, 36f)
+            cubicTo(1f, 10f, 10f, 1f, 36f, 1f)
             close()
         }
         val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        canvas.save()
-        canvas.clipPath(shape)
-        p.tone(if (dark) 0xff394152.toInt() else kind.light, if (dark) 0xff0b101d.toInt() else kind.deep)
+        val top = kind?.light ?: if (dark) 0xff535968.toInt() else 0xfffafbff.toInt()
+        val base = kind?.deep ?: if (dark) 0xff242934.toInt() else 0xffd5dce5.toInt()
+        p.shader = LinearGradient(50f, 1f, 50f, 99f, top, base, Shader.TileMode.CLAMP)
         canvas.drawPath(shape, p)
         p.shader = null
-        draw.invoke(canvas, p)
-        canvas.restore()
-        p.clearShadowLayer()
+        if (dark && kind != null) {
+            p.color = 0x20031229
+            canvas.drawPath(shape, p)
+        }
         p.style = Paint.Style.STROKE
-        p.strokeWidth = 1.5f
-        p.tone(0x99ffffff.toInt(), 0x27051128)
-        canvas.scale(.982f, .982f, 50f, 50f)
+        p.strokeWidth = 1.4f
+        p.color = Color.WHITE
+        p.shader = LinearGradient(50f, 0f, 50f, 100f, 0x64ffffff, 0x24041431, Shader.TileMode.CLAMP)
         canvas.drawPath(shape, p)
+        p.shader = null
+        p.style = Paint.Style.FILL
+        draw.invoke(canvas, p)
         return bitmap
     }
 
-    private fun Paint.tone(a: Int, b: Int) {
-        color = -1
-        shader = LinearGradient(35f, 6f, 53f, 91f, a, b, Shader.TileMode.CLAMP)
-    }
-
     fun own(kind: Kind, size: Int, dark: Boolean = false) = tile(size, kind, dark) { p ->
-        val ice = if (dark) kind.light else -1
-        val shade = if (dark) kind.deep else 0xffc2d8fa.toInt()
-        p.setShadowLayer(4f, 0f, 3f, 0x49031538)
-        when (kind) {
-            Kind.APPS -> {
-                val colors = intArrayOf(0x299bff, 0xff985c, 0x7166ee, 0x29c895, 0xf55982, 0x209ed7, 0x885ae9, 0xfaa424, 0x2cc2cc)
-                for (i in colors.indices) {
-                    val x = 19f + i % 3 * 22
-                    val y = 19f + i / 3 * 22
-                    p.color = colors[i] or (255 shl 24)
-                    drawRoundRect(x, y, x + 18, y + 18, 6f, 6f, p)
+        val mark = Path().apply {
+            when (kind) {
+                Kind.APPS -> for (x in 22..56 step 34) for (y in 22..56 step 34) {
+                    addRoundRect(x.toFloat(), y.toFloat(), x+22f, y+22f, 2f, 2f, Path.Direction.CW)
                 }
-            }
-            Kind.FILES -> {
-                p.color = ice
-                val tab = Path().apply {
-                    moveTo(15f, 65f); lineTo(15f, 31f); quadTo(15f, 24f, 23f, 24f)
-                    lineTo(40f, 24f); lineTo(48f, 32f); lineTo(78f, 32f)
-                    quadTo(85f, 32f, 85f, 40f); lineTo(85f, 65f); close()
+                Kind.FILES -> {
+                    moveTo(18f, 68f)
+                    lineTo(18f, 31f)
+                    quadTo(18f, 25f, 24f, 25f)
+                    lineTo(39f, 25f)
+                    lineTo(49f, 35f)
+                    lineTo(76f, 35f)
+                    quadTo(82f, 35f, 82f, 41f)
+                    lineTo(82f, 68f)
+                    quadTo(82f, 74f, 76f, 74f)
+                    lineTo(24f, 74f)
+                    quadTo(18f, 74f, 18f, 68f)
+                    close()
+                    moveTo(18f, 45f)
+                    lineTo(82f, 45f)
                 }
-                drawPath(tab, p)
-                p.color = 0xff689ae9.toInt()
-                drawRoundRect(20f, 38f, 80f, 71f, 6f, 6f, p)
-                p.tone(ice, shade)
-                drawRoundRect(13f, 44f, 87f, 77f, 8f, 8f, p)
-            }
-            Kind.LIBRARY -> {
-                p.tone(ice, if (dark) shade else 0xffddfff4.toInt())
-                drawRoundRect(14f, 30f, 86f, 70f, 20f, 20f, p)
-                p.shader = null
-                p.clearShadowLayer()
-                p.color = 0xff065051.toInt()
-                drawRoundRect(24f, 47f, 44f, 53f, 3f, 3f, p)
-                drawRoundRect(31f, 40f, 37f, 60f, 3f, 3f, p)
-                drawCircle(62f, 55f, 4.5f, p)
-                drawCircle(72f, 45f, 4.5f, p)
-            }
-            Kind.SETTINGS -> {
-                p.color = 0xff293344.toInt()
-                drawCircle(50f, 50f, 37f, p)
-                p.tone(ice, shade)
-                save()
-                repeat(12) {
-                    drawRoundRect(46f, 16f, 54f, 32f, 3f, 3f, p)
-                    rotate(30f, 50f, 50f)
+                Kind.LIBRARY -> {
+                    moveTo(36f, 29f)
+                    lineTo(64f, 29f)
+                    cubicTo(75f, 29f, 78f, 36f, 81f, 50f)
+                    lineTo(84f, 65f)
+                    cubicTo(86f, 76f, 78f, 79f, 71f, 72f)
+                    lineTo(61f, 62f)
+                    lineTo(39f, 62f)
+                    lineTo(29f, 72f)
+                    cubicTo(22f, 79f, 14f, 76f, 16f, 65f)
+                    lineTo(19f, 50f)
+                    cubicTo(22f, 36f, 25f, 29f, 36f, 29f)
+                    close()
+                    moveTo(29f, 46f); lineTo(43f, 46f)
+                    moveTo(36f, 39f); lineTo(36f, 53f)
+                    moveTo(60f, 50f); lineTo(60.2f, 50f)
+                    moveTo(69f, 42f); lineTo(69.2f, 42f)
                 }
-                restore()
-                drawCircle(50f, 50f, 26f, p)
-                p.tone(0xff1b2030.toInt(), 0xff8392ae.toInt())
-                drawCircle(50f, 50f, 17f, p)
-                p.tone(ice, shade)
-                drawCircle(50f, 50f, 9f, p)
-            }
-            Kind.WINDOWS -> {
-                p.tone(0xffdfceff.toInt(), 0xff8b66ef.toInt())
-                drawRoundRect(35f, 22f, 84f, 61f, 8f, 8f, p)
-                p.tone(ice, shade)
-                drawRoundRect(16f, 39f, 69f, 78f, 8f, 8f, p)
-                p.clearShadowLayer()
-                p.shader = null
-                p.color = 0xff6251b8.toInt()
-                repeat(3) { drawCircle(24f + it * 6, 46f, 1.8f, p) }
-            }
-            Kind.TRASH -> {
-                p.tone(-1, 0xff738bae.toInt())
-                drawRoundRect(28f, 33f, 72f, 80f, 9f, 9f, p)
-                p.shader = null
-                p.color = 0xff526682.toInt()
-                repeat(3) { drawRoundRect(38f + it * 10, 43f, 42f + it * 10, 71f, 2f, 2f, p) }
-                p.tone(-1, shade)
-                drawRoundRect(41f, 19f, 59f, 30f, 5f, 5f, p)
-                drawRoundRect(23f, 26f, 77f, 34f, 4f, 4f, p)
+                Kind.SETTINGS -> {
+                    val angles = doubleArrayOf(-15.0, -8.0, 8.0, 15.0)
+                    for (tooth in 0..7) {
+                        val angle = tooth * 45 - 90
+                        for (point in 0..3) {
+                            val a = Math.toRadians(angle + angles[point])
+                            val r = if (point == 1 || point == 2) 31f else 25f
+                            val x = 50f + r * kotlin.math.cos(a).toFloat()
+                            val y = 50f + r * kotlin.math.sin(a).toFloat()
+                            if (tooth == 0 && point == 0) moveTo(x, y) else lineTo(x, y)
+                        }
+                    }
+                    close()
+                    addCircle(50f, 50f, 12f, Path.Direction.CW)
+                }
+                Kind.WINDOWS -> {
+                    addRoundRect(20f, 25f, 47f, 55f, 2f, 2f, Path.Direction.CW)
+                    addRoundRect(57f, 25f, 80f, 39f, 2f, 2f, Path.Direction.CW)
+                    addRoundRect(20f, 65f, 47f, 76f, 2f, 2f, Path.Direction.CW)
+                    addRoundRect(57f, 49f, 80f, 76f, 2f, 2f, Path.Direction.CW)
+                }
+                Kind.TRASH -> {
+                    moveTo(22f, 31f); lineTo(78f, 31f)
+                    moveTo(40f, 30f); lineTo(40f, 21f); lineTo(60f, 21f); lineTo(60f, 30f)
+                    moveTo(29f, 32f); lineTo(33f, 78f); lineTo(67f, 78f); lineTo(71f, 32f)
+                    moveTo(43f, 44f); lineTo(44f, 65f)
+                    moveTo(57f, 44f); lineTo(56f, 65f)
+                }
             }
         }
+        p.style = Paint.Style.STROKE
+        p.strokeCap = Paint.Cap.ROUND
+        p.strokeJoin = Paint.Join.ROUND
+        p.strokeWidth = 5.2f
+        p.color = Color.WHITE
+        p.setShadowLayer(2f, 0f, 1.5f, 0x38031229)
+        drawPath(mark, p)
     }
 
-    fun plate(icon: Bitmap, size: Int, dark: Boolean = false) = tile(size, Kind.APPS, dark) { p ->
+    fun plate(icon: Bitmap, size: Int, dark: Boolean = false) = tile(size, null, dark) { p ->
         val src = if (icon.config == Bitmap.Config.HARDWARE) icon.copy(Bitmap.Config.ARGB_8888, false) else icon
         val k = 38f / maxOf(src.width, src.height)
         val x = src.width * k

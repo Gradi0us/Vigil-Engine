@@ -13,13 +13,19 @@ import com.vigil.engine.ui.theme.Ui
 class Sidebar(c: Context) : KitLine(c) {
     data class Item(val id: String, val icon: Icon, val tint: Int, val title: String, val badge: String? = null)
     private val col = Ui.colors(c)
-    var items: List<Item> = emptyList()
-        set(v) {
-            field = v
-            removeAllViews()
-            for (item in v) addView(Entry(item), MATCH, WRAP)
-            refresh()
+    var plain = true
+        set(value) {
+            if (field == value) return
+            field = value
+            rebuild()
         }
+    var items: List<Item> = emptyList()
+        set(v) { field = v; rebuild() }
+    private fun rebuild() {
+        removeAllViews()
+        for (item in items) addView(Entry(item), MATCH, WRAP)
+        refresh()
+    }
     var selected: String? = null
         set(v) { field = v; refresh() }
     var active = true
@@ -29,7 +35,7 @@ class Sidebar(c: Context) : KitLine(c) {
         orientation = VERTICAL
         setBackgroundColor(col.sidebar)
         minimumWidth = px(Dim.SIDEBAR)
-        val pad = px(Dim.LIGHT_GAP)
+        val pad = px(Dim.GAP)
         setPadding(pad, pad, pad, pad)
     }
     private fun refresh() {
@@ -38,19 +44,24 @@ class Sidebar(c: Context) : KitLine(c) {
     private inner class Entry(private val item: Item) : KitLine(this@Sidebar.context) {
         private val name = label(context)
         private val count = label(context, Type.NOTE, 600)
-        private val inset = (Dim.HIT - Dim.SIDE_ROW) / 2
+        private val inset = Dim.SIDE_INSET
+        private val selection = rounded(col.accent)
+        private val highlight = InsetDrawable(selection, 0, px(inset), 0, px(inset))
+        private val emblem = Emblem(context, item.icon, if (plain) null else item.tint)
         init {
             interactive(listOfNotNull(item.title, item.badge).joinToString(", "), inset)
-            val pad = px(Dim.LIGHT_GAP)
-            setPadding(pad, px(5), pad, px(5))
-            addView(Emblem(context, item.icon, item.tint), px(24), px(24))
+            val pad = px(Dim.GAP)
+            setPadding(pad, 0, pad, 0)
+            addView(emblem, px(Dim.SIDE_ICON), px(Dim.SIDE_ICON))
             name.text = item.title
-            name.setPadding(pad, 0, pad, 0)
+            name.maxLines = 1
+            name.ellipsize = TextUtils.TruncateAt.END
+            name.setPadding(pad, 0, 0, 0)
             addView(name, LayoutParams(0, WRAP, 1f))
             if (!item.badge.isNullOrEmpty()) {
                 count.text = item.badge
-                count.setPadding(px(5), px(2), px(5), px(2))
-                count.background = rounded(col.select)
+                count.setPadding(pad, 0, pad, 0)
+                count.setSurface(rounded(col.select))
                 addView(count)
             }
             setOnClickListener {
@@ -61,8 +72,9 @@ class Sidebar(c: Context) : KitLine(c) {
         fun refresh() {
             isSelected = item.id == selected
             val front = isSelected && active
-            background = if (isSelected) InsetDrawable(rounded(if (front) col.accent else col.select),
-                0, px(inset), 0, px(inset)) else null
+            if (isSelected) selection.setColor(if (front) col.accent else col.select)
+            setSurface(if (isSelected) highlight else null)
+            emblem.tint = if (front) col.onAccent else col.accent
             name.setTextColor(if (front) col.onAccent else col.text)
             count.setTextColor(if (front) col.onAccent else col.text2)
         }
@@ -91,6 +103,8 @@ class Toolbar(c: Context) : KitLine(c) {
     }
     init {
         minimumHeight = px(Dim.TITLE)
+        prev.navigation(true)
+        next.navigation(false)
         prev.setOnClickListener { back?.invoke() }
         next.setOnClickListener { forward?.invoke() }
         back = null
@@ -100,7 +114,7 @@ class Toolbar(c: Context) : KitLine(c) {
         addView(next)
         val stack = LinearLayout(c).apply {
             orientation = VERTICAL
-            setPadding(px(6), px(2), px(6), px(2))
+            setPadding(0, 0, px(Dim.GAP), 0)
             for (v in arrayOf(heading, sub)) {
                 v.maxLines = 1
                 v.ellipsize = TextUtils.TruncateAt.END
