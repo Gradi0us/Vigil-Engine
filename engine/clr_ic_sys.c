@@ -51,6 +51,10 @@ IC(fv_get) { Object *o = A(Object *, 0); const u16 *p = A(u16 *, 1); const i32 n
 IC(pr_mods) {
     Object *me = A(Object *, 0); u64 h = A(u64, 1), m[1024]; u32 n = 0; if (!h) h = ~0ull; if (!(u32)WIN("psapi", EnumProcessModules, h, (u64)m, sizeof m, (u64)&n)) n = 0; n /= 8; if (n > 1024) n = 1024; Class *c = cls_in(me, "System.Diagnostics", "ProcessModule"), *vc = cls_in(me, "System.Diagnostics", "FileVersionInfo"); Array *volatile v = arr_new(t, cls_array(c), n);
     for (u32 i = 0; i < n; i++) { Object *volatile o = obj_new(t, c); ARR(v, Object *)[i] = o; u16 b[1024]; u64 mi[3] = { 0 }; WIN("psapi", GetModuleInformation, h, m[i], (u64)mi, 24); OF(o, "baseaddr", u64) = mi[0]; OF(o, "memory_size", i32) = (i32)mi[1]; OF(o, "entryaddr", u64) = mi[2]; b[0] = 0; WIN("psapi", GetModuleBaseNameW, h, m[i], (u64)b, 1024); set_str(t, o, "modulename", wstr(t, b)); b[0] = 0; WIN("psapi", GetModuleFileNameExW, h, m[i], (u64)b, 1024); set_str(t, o, "filename", wstr(t, b)); Object *volatile f = obj_new(t, vc); file_version(t, f, b); OF(o, "version_info", Object *) = f; }
+    if ((u32)K32(GetProcessId, h) == (u32)K32(GetCurrentProcessId)) { // như Mono: các assembly của AppDomain này đứng sau, tên "[In Memory] <assembly>"
+        extern int dom_cur(void); const int dc = dom_cur(); i32 k = (i32)n; for (Image *i = clr_images; i; i = i->next) k += i->corlib || i->dom == dc; Array *volatile w = arr_new(t, cls_array(c), k); memcpy(w->data, v->data, 8ul * n); v = w; k = (i32)n;
+        for (Image *i = clr_images; i && k < v->len; i = i->next) { if (!i->corlib && i->dom != dc) continue; Object *volatile o = obj_new(t, c); ARR(v, Object *)[k++] = o; char b[600]; snprintf(b, sizeof b, "[In Memory] %s", i->name ? i->name : ""); String *volatile s = str_utf8(t, b); set_str(t, o, "filename", s); String *mn = str_utf8(t, b + 12); set_str(t, o, "modulename", mn); OF(o, "baseaddr", u64) = (u64)i->file; OF(o, "memory_size", i32) = (i32)i->file_size; Object *volatile f = obj_new(t, vc); set_str(t, f, "filename", s); OF(f, "filemajorpart", i32) = i->ver[0]; OF(f, "fileminorpart", i32) = i->ver[1]; OF(f, "filebuildpart", i32) = i->ver[2]; OF(o, "version_info", Object *) = f; }
+    }
     RET(Array *, v);
 }
 typedef struct { u64 handle; i32 pid; Array *env; String *user, *domain; u64 password; u8 profile; } ProcInfo;
@@ -212,6 +216,32 @@ IC(mm_view) { // handle, offset, ref size, access, out view, out base
 IC(mm_unmap) { View *v = A(View *, 0); const bool ok = (u32)K32(UnmapViewOfFile, v->at) != 0; free(v); RET(i32, ok); } IC(mm_flush) { View *v = A(View *, 0); if (v) K32(FlushViewOfFile, v->at, 0); } IC(mm_close) { K32(CloseHandle, A(u64, 0)); } IC(mm_inherit) { K32(SetHandleInformation, A(u64, 0), 1, A(u32, 1) & 1); }
 
 #define NM(n) "Microsoft.Win32.NativeMethods::" n
+// ---- kho chứng chỉ ----
+// Bản X509Store dành cho Windows của Mono để trống Import, Remove, Clear (ném NotImplementedException): làm thay bằng crypt32
+static u64 xs_handle(Object *me) { Object *h = OF(me, "_handle", Object *); return h ? OF(h, "handle", u64) : 0; }
+_Noreturn static void xs_fail(ClrThread *t, u32 e) { clr_throw_new(t, "System.Security.Cryptography", "CryptographicException", "Certificate store error 0x%08x", e); }
+IC(xs_import) {
+    Object *me = A(Object *, 0), *x = A(Object *, 1); if (!x) clr_throw_new(t, "System", "ArgumentNullException", "certificate"); Array *d = OF(x, "m_encodedcert", Array *);
+    if (!(u32)WIN("crypt32", CertAddEncodedCertificateToStore, xs_handle(me), 0x10001, (u64)d->data, (u64)d->len, 3, 0)) xs_fail(t, t->last_err); // 3: thay bản cũ
+}
+static bool xs_drop(ClrThread *t, u64 h, Array *d) { // d NULL: xoá hết
+    bool any = false; for (u64 k = 0; (k = WIN("crypt32", CertEnumCertificatesInStore, h, k));) { const u8 *b = (const u8 *)k; u8 *p; u32 n; memcpy(&p, b + 8, 8); memcpy(&n, b + 16, 4); if (d && (n != (u32)d->len || memcmp(p, d->data, n))) continue; const u64 q = WIN("crypt32", CertDuplicateCertificateContext, k); if (!(u32)WIN("crypt32", CertDeleteCertificateFromStore, q)) { const u32 e = t->last_err; WIN("crypt32", CertFreeCertificateContext, k); xs_fail(t, e); } any = true; WIN("crypt32", CertFreeCertificateContext, k); if (d) break; k = 0; }
+    return any;
+}
+IC(xs_remove) { Object *x = A(Object *, 1); if (!x) clr_throw_new(t, "System", "ArgumentNullException", "certificate"); xs_drop(t, xs_handle(A(Object *, 0)), OF(x, "m_encodedcert", Array *)); }
+IC(xs_clear) { xs_drop(t, xs_handle(A(Object *, 0)), NULL); }
+// Ping của Mono trên Windows tự mở ổ thô, chỉ biết IPv4 và hỏng khi gói báo lỗi dài hơn gói gửi: dùng IcmpSendEcho như .NET Framework
+IC(pg_send) { // (IPAddress, hạn ms, dữ liệu, PingOptions)
+    Object *volatile ad = A(Object *, 1), *volatile op = A(Object *, 4); const u32 lim = A(u32, 2); Array *volatile d = A(Array *, 3); Array *nums = OF(ad, "_numbers", Array *); const bool six = nums != NULL; const u32 n = (u32)d->len, cap = n + (six ? 36 : 40) + 64; u8 *b = calloc(1, cap), *data = malloc(n + 1ul); memcpy(data, d->data, n); u64 o[2] = { 128, 0 }; if (op) { ((u8 *)o)[0] = (u8)OF(op, "ttl", i32); ((u8 *)o)[2] = OF(op, "dontFragment", u8) ? 2 : 0; }
+    const u64 h = six ? WIN("iphlpapi", Icmp6CreateFile) : WIN("iphlpapi", IcmpCreateFile); u32 k; u8 to[28] = { 23 }, from[28] = { 23 };
+    if (six) { for (int i = 0; i < 8; i++) { const u16 v = ARR(nums, u16)[i]; to[8 + 2 * i] = (u8)(v >> 8); to[9 + 2 * i] = (u8)v; } const u32 sc = OF(ad, "_addressOrScopeId", u32); memcpy(to + 24, &sc, 4); k = (u32)WIN("iphlpapi", Icmp6SendEcho2, h, 0, 0, 0, (u64)from, (u64)to, (u64)data, n, (u64)o, (u64)b, cap, lim); }
+    else k = (u32)WIN("iphlpapi", IcmpSendEcho, h, OF(ad, "_addressOrScopeId", u32), (u64)data, n, (u64)o, (u64)b, cap, lim);
+    const u32 err = t->last_err; WIN("iphlpapi", IcmpCloseHandle, h); free(data); u32 st = err, rtt = 0; if (k) { memcpy(&st, b + (six ? 28 : 4), 4); memcpy(&rtt, b + (six ? 32 : 8), 4); }
+    if (!k && (err < 11001 || err > 11050)) { free(b); if (err == 1231 || err == 1232) st = err == 1231 ? 11002 : 11003; else clr_throw_new(t, "System.Net.NetworkInformation", "PingException", "An exception occurred during a Ping request. (%u)", err); b = NULL; } // .NET: gói không đi được vì không có đường thì cũng là một trạng thái
+    Object *volatile r_ = obj_new(t, cls_in(ad, "System.Net.NetworkInformation", "PingReply")); const u32 got = k && !st ? (six ? n : *(u16 *)(b + 12)) : 0; Array *a_ = arr_new(t, K.a_u1, (i32)got); if (got) memcpy(a_->data, b + (six ? 36 : 40), got); OF(r_, "buffer", Array *) = a_; OF(r_, "ipStatus", i32) = (i32)st; OF(r_, "rtt", i64) = st ? 0 : rtt; if (!st) OF(r_, "options", Object *) = op;
+    if (k && !st) OF(r_, "address", Object *) = ad; else if (k && !six) { Object *q = obj_new(t, ad->cls); memcpy(&OF(q, "_addressOrScopeId", u32), b, 4); OF(r_, "address", Object *) = q; } // gói báo lỗi: địa chỉ nơi báo
+    free(b); RET(Object *, r_);
+}
 #define PR(n) "System.Diagnostics.Process::" n
 #define SO(n) "System.Net.Sockets.Socket::" n
 #define MM(n) "System.IO.MemoryMappedFiles.MemoryMapImpl::" n
@@ -220,6 +250,7 @@ const IcEnt ic_sys[] = {
 #define KP(n) "Mono.Security.Cryptography.KeyPairPersistence::" n
     { KP("_CanSecure"), kp_yes }, { KP("_ProtectUser"), kp_yes }, { KP("_ProtectMachine"), kp_yes }, { KP("_IsUserProtected"), kp_yes }, { KP("_IsMachineProtected"), kp_yes },
     { "System.Diagnostics.Stopwatch::GetTimestamp", sw_now }, { NM("GetCurrentProcess"), pr_cur }, { NM("GetExitCodeProcess"), pr_exit }, { NM("GetProcessIdFromHandle"), pr_idof }, { NM("TerminateProcess"), pr_kill }, { NM("WaitForInputIdle"), pr_idle }, { NM("GetProcessWorkingSetSize"), pr_getws }, { NM("SetProcessWorkingSetSize"), pr_setws }, { NM("GetProcessTimes"), pr_times }, { NM("GetCurrentProcessId"), pr_pid }, { NM("GetPriorityClass"), pr_getpc }, { NM("SetPriorityClass"), pr_setpc }, { NM("CloseProcess"), pr_close },
+    { "+Mono.Security.X509.X509Store::Import(Mono.Security.X509.X509Certificate)", xs_import }, { "+Mono.Security.X509.X509Store::Remove(Mono.Security.X509.X509Certificate)", xs_remove }, { "+Mono.Security.X509.X509Store::Clear", xs_clear }, { "+System.Net.NetworkInformation.Ping::SendPrivileged", pg_send },
     { PR("MainWindowHandle_icall"), pr_window }, { PR("GetModules_icall"), pr_mods }, { PR("GetProcessData"), pr_data }, { PR("ProcessName_icall"), pr_name }, { PR("GetProcess_internal"), pr_open }, { PR("GetProcesses_internal"), pr_all }, { PR("ShellExecuteEx_internal"), pr_shell }, { PR("CreateProcess_internal"), pr_create },
     { "System.Diagnostics.DefaultTraceListener::WriteWindowsDebugString", dbg_out }, { "System.Diagnostics.FileVersionInfo::GetVersionInfo_icall", fv_get }, { "System.IO.FileSystemWatcher::InternalSupportsFSW", sys_one }, { "System.Configuration.DefaultConfig::get_bundled_machine_config", sys_null }, { "System.Configuration.DefaultConfig::get_machine_config_path", sys_cfg }, { "System.Web.Util.ICalls::GetMachineConfigPath", sys_cfg }, { "System.Web.Util.ICalls::GetMachineInstallDirectory", sys_dir }, { "System.Configuration.InternalConfigurationHost::get_bundled_machine_config", sys_null }, { "System.Configuration.InternalConfigurationHost::get_bundled_app_config", sys_null },
     { "System.Threading.Semaphore::CreateSemaphore_icall", se_create }, { "System.Threading.Semaphore::OpenSemaphore_icall", se_open }, { "System.Threading.Semaphore::ReleaseSemaphore_internal", se_release },

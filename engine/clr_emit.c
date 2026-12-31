@@ -373,7 +373,10 @@ static void sv_decl(Sv *S, u32 parent, Array *v) { if (v) for (i32 i = 0; i < v-
 static void sv_resources(Sv *S, Array *v, u32 impl) {
     if (v) for (i32 i = 0; i < v->len; i++) {
         Array *d = VT(v, i, Array *, "data"); String *n = VT(v, i, String *, "name"), *fn = VT(v, i, String *, "filename"); const u32 at = VT(v, i, u32, "attrs"); if (impl) { SROW(T_MANRES, VT(v, i, u32, "offset"), at, sv_sobj(S, n), impl); continue; }
-        if (fn) { u8 h[20]; if (d) sha1_buf(d->data, (size_t)d->len, h); char *fp = str_c(fn), *bs = strrchr(fp, '\\'), *sl = strrchr(fp, '/'); if (sl > bs || !bs) bs = sl; const u32 fk = sv_str(S, bs ? bs + 1 : fp); free(fp); /* bảng File chỉ ghi tên, không ghi đường dẫn */ const u32 k = SROW(T_FILE, 1, fk, d ? sv_blob(S, h, 20) : 0); SROW(T_MANRES, 0, at, sv_sobj(S, n), k << 2); continue; }
+        if (fn) { // bảng File chỉ giữ tên tệp; băm lấy từ dữ liệu có sẵn, không thì từ chính tệp đó
+            u8 h[20]; bool ok = d != NULL; char *full = str_c(fn), *base = full, hp[1200]; for (char *q = full; *q; q++) if (*q == '\\' || *q == '/') base = q + 1; if (d) sha1_buf(d->data, (size_t)d->len, h);
+            else { FILE *f = path_host(full, hp, sizeof hp) ? fopen(hp, "rb") : NULL; if (f) { fseek(f, 0, SEEK_END); const long z = ftell(f); rewind(f); u8 *b = malloc((size_t)z + 1); ok = fread(b, 1, (size_t)z, f) == (size_t)z; if (ok) sha1_buf(b, (size_t)z, h); free(b); fclose(f); } }
+            const u32 k = SROW(T_FILE, 1, sv_str(S, base), ok ? sv_blob(S, h, 20) : 0); free(full); SROW(T_MANRES, 0, at, sv_sobj(S, n), k << 2); continue; }
         pad4(&S->res, 8); const u32 off = S->res.n, len = d ? (u32)d->len : 0; bn(&S->res, &len, 4); if (d) bn(&S->res, d->data, len); VT(v, i, u32, "offset") = off; SROW(T_MANRES, off, at, sv_sobj(S, n), 0);
     }
 }

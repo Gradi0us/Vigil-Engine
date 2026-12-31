@@ -486,8 +486,16 @@ F(IsTextUnicode) { // chỉ xét dấu BOM, độ dài và tỉ lệ byte 0
     for (i32 i = 1; i < n; i += 2) z += !b[i];
     if (z == (u32)n / 2) r |= 1 | 2; else if (z > (u32)n / 4) r |= 2; if (z) r |= 0x1000; if (t) *t = (i32)(r & want); return (r & want & 0x100f) && !(r & 0x200);
 }
-AW(OpenEventLog) { (void)w; return fail(c, 1722); }
-F(CloseEventLog) { return fail(c, E_HANDLE); }
+// Nhật ký sự kiện: ReportEvent chỉ ghi ra nhật ký của engine, không giữ bản ghi, nên mở nhật ký nào của máy này cũng thấy rỗng. Máy khác: không có RPC
+static u64 win_call(Cpu *c, const char *dll, const char *name, int n, const u64 *a); // nt_core_ext.h
+static void evlog_gone(Obj *o) { free(o); }
+AW(OpenEventLog) {
+    STR(server, 0); STR(name, 1); if (!name || !*name) return fail(c, E_PARAM);
+    if (server && *server) { const char *q = server; while (*q == '\\') q++; u16 me[64]; u32 n = 64; char h[200] = ""; if (win_call(c, "kernel32", "GetComputerNameW", 2, (u64[]){ (u64)me, (u64)&n })) w2a(me, -1, h, sizeof h); if (strcmp(q, ".") && strcasecmp(q, "localhost") && strcasecmp(q, h)) return fail(c, 1722); }
+    if (!strcasecmp(name, "Security")) return fail(c, E_ACCESS);
+    Obj *o = calloc(1, sizeof *o); if (!o) return fail(c, E_MEMORY); obj_init(o, OBJ_OTHER, evlog_gone); const u64 id = handle_new(o); if (!id) { obj_put(o); return fail(c, E_MEMORY); } return id;
+}
+F(CloseEventLog) { return handle_close(arg(c, 0)); }
 AW(StartTrace) { (void)w; if (P(u64, 0)) *P(u64, 0) = 0; return E_ACCESS; }
 AW(ControlTrace) { (void)w; (void)c; return 4201; } // ERROR_WMI_INSTANCE_NOT_FOUND
 AW(OpenTrace) { (void)w; return failv(c, E_ACCESS, ~0ull); }

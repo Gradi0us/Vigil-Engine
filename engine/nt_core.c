@@ -6180,7 +6180,7 @@ static u8 *version_read(const char *win, u32 *size, u32 *error) {
     bool is_pe = pread(fd, mz, 64, 0) == 64 && mz[0] == 'M' && mz[1] == 'Z' && pread(fd, &sig, 4, *(u32 *)(void *)(mz + 60)) == 4 && sig == 0x4550;
     *error = pe_read_data(fd, &request, &bytes, size);
     close(fd);
-    if (*error || *size <= 92) {
+    if (*error || *size < 92) { // 92: phần đầu và VS_FIXEDFILEINFO, không có bảng chuỗi
         if (!*error) *error = 1812;
         else if (*error == 1812 && is_pe) *error = E_NORESTYPE; // PE không có phần tài nguyên
         free(bytes); return NULL; }

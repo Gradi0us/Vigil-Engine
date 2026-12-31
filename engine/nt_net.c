@@ -214,11 +214,13 @@ struct Sock {
     pthread_mutex_t mu;
     int fd, af, type, proto;          // af theo Linux
     bool overlapped;                  // socket(), WSASocket có WSA_FLAG_OVERLAPPED
+    bool ping;                        // SOCK_RAW ICMP chạy trên ổ ping của nhân (không có quyền mở ổ thô): nhân tự đặt số hiệu và cắt đầu IP
+    u16 ping_id;                      // số hiệu chương trình đã gửi, trả lại chỗ cũ khi nhận
     bool unnamed;                     // nối bằng AcceptEx, ConnectEx mà chưa SO_UPDATE_*_CONTEXT: getpeername báo chưa nối
     bool nonblock, listening, connecting, connected, failed, reuse, exclusive, quiet_refused, in_epoll;
     _Atomic bool bound, closed, tcp_reset;
     _Atomic int blockers, refused;    // refused: lỗi ICMP đã gặp lúc gửi, để dành cho lượt nhận kế
-    _Atomic u32 so_err;
+    _Atomic u32 so_err, conn_err;     // conn_err: lần nối hỏng gần nhất, SO_ERROR còn báo cho tới lần nối sau
     u8 shut, notify;
     u32 rcv_ms, snd_ms, rcvbuf, sndbuf;
     i64 since;                        // lúc nối xong
@@ -324,6 +326,34 @@ static int raw_socket(int af, int type, int proto) { // fd mới với các mặ
         if (af == AF_INET) setsockopt(fd, IPPROTO_IP, IP_RECVERR, &one, sizeof one); else setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &one, sizeof one);
     }
     return fd;
+}
+// ---- ICMP ----
+// Android không cho ứng dụng mở ổ thô, nhưng cho mở ổ ping: SOCK_DGRAM + IPPROTO_ICMP. Ổ ping chỉ gửi echo và chỉ nhận trả lời của chính nó.
+static int ping_socket(int af) { // như raw_socket, cho ICMP
+    const int fd = raw_socket(af, SOCK_DGRAM, af == AF_INET6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP); int no = 0;
+    if (fd >= 0 && af == AF_INET) setsockopt(fd, IPPROTO_IP, IP_RECVERR, &no, sizeof no); else if (fd >= 0) setsockopt(fd, IPPROTO_IPV6, IPV6_RECVERR, &no, sizeof no);
+    return fd;
+}
+static u16 inet_sum(const u8 *p, size_t n) { u32 v = 0; for (size_t i = 0; i + 1 < n; i += 2) v += (u32)p[i] << 8 | p[i + 1]; if (n & 1) v += (u32)p[n - 1] << 8; while (v >> 16) v = (v & 0xffff) + (v >> 16); return (u16)~v; }
+static void put_be16(u8 *p, u16 v) { p[0] = (u8)(v >> 8); p[1] = (u8)v; }
+static void ping_sent(Sock *s, const struct msghdr *m) { // nhớ số hiệu: byte 4, 5 của gói
+    u8 h[6]; size_t n = 0; for (size_t i = 0; i < (size_t)m->msg_iovlen && n < sizeof h; i++) { const size_t k = m->msg_iov[i].iov_len < sizeof h - n ? m->msg_iov[i].iov_len : sizeof h - n; memcpy(h + n, m->msg_iov[i].iov_base, k); n += k; }
+    if (n == sizeof h) s->ping_id = (u16)(h[4] << 8 | h[5]);
+}
+static ssize_t ping_recv(Sock *s, struct msghdr *m, int flags) { // recvmsg cho ra đúng gói mà ổ thô của Windows đưa: IPv4 có đầu IP, số hiệu của chương trình
+    static _Thread_local u8 b[65536 + 20]; Addr from; memset(&from, 0, sizeof from); struct iovec v = { b + 20, sizeof b - 20 }; struct msghdr h = { .msg_iov = &v, .msg_iovlen = 1, .msg_name = &from, .msg_namelen = sizeof from };
+    ssize_t r = recvmsg(s->fd, &h, flags); if (r < 0) return r;
+    u8 *q = b + 20; if (r >= 8) { put_be16(q + 4, s->ping_id); if (s->af == AF_INET) { q[2] = q[3] = 0; put_be16(q + 2, inet_sum(q, (size_t)r)); } }
+    if (s->af == AF_INET) {
+        Addr me; socklen_t ml = sizeof me; memset(b, 0, 20); b[0] = 0x45; put_be16(b + 2, (u16)(r + 20)); b[8] = 128; b[9] = IPPROTO_ICMP; memcpy(b + 12, &from.in.sin_addr, 4);
+        if (!getsockname(s->fd, &me.sa, &ml)) memcpy(b + 16, &me.in.sin_addr, 4);
+        put_be16(b + 10, inet_sum(b, 20)); q = b; r += 20;
+    }
+    if (m->msg_name) { if (m->msg_namelen > h.msg_namelen) m->msg_namelen = h.msg_namelen; memcpy(m->msg_name, &from, m->msg_namelen); }
+    m->msg_controllen = 0; m->msg_flags = h.msg_flags; size_t at = 0;
+    for (size_t i = 0; i < (size_t)m->msg_iovlen && at < (size_t)r; i++) { const size_t k = m->msg_iov[i].iov_len < (size_t)r - at ? m->msg_iov[i].iov_len : (size_t)r - at; memcpy(m->msg_iov[i].iov_base, q + at, k); at += k; }
+    if (at < (size_t)r) m->msg_flags |= MSG_TRUNC;
+    return (ssize_t)at;
 }
 static u64 sock_publish(Cpu *c, Sock *s) {
     u64 h = handle_new(&s->o);
@@ -431,7 +461,7 @@ static int recv_try(Sock *s, struct msghdr *m, int flags, size_t *got) {
     if (s->type != SOCK_STREAM) touch(m->msg_iov, (int)m->msg_iovlen);
     for (int tries = 0;;) {
         socklen_t nl = m->msg_namelen; size_t cl = m->msg_controllen;
-        ssize_t r = recvmsg(s->fd, m, flags | MSG_DONTWAIT | MSG_NOSIGNAL);
+        ssize_t r = s->ping ? ping_recv(s, m, flags | MSG_DONTWAIT) : recvmsg(s->fd, m, flags | MSG_DONTWAIT | MSG_NOSIGNAL);
         if (r >= 0) { net_io(s, "recv", r); *got = (size_t)r; return m->msg_flags & MSG_TRUNC && s->type != SOCK_STREAM ? WSAEMSGSIZE : 0; }
         int e = errno; m->msg_namelen = nl; m->msg_controllen = cl;
         if (e == EINTR) continue;
@@ -453,6 +483,7 @@ static int send_try(Sock *s, struct msghdr *m, int flags, size_t *sent) {
     if (s->type == SOCK_STREAM) { u32 e = stream_error(s); if (e) return (int)e; }
     for (int tries = 0;;) {
         ssize_t r = sendmsg(s->fd, m, flags | MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (r >= 0 && s->ping) ping_sent(s, m);
         if (r >= 0) { net_io(s, "send", r); *sent = (size_t)r; return 0; }
         int e = errno;
         if (e == EINTR) continue;
@@ -483,7 +514,7 @@ static int connect_poll(Sock *s) { // lượt nối đang dở đã xong chưa
     if (err) e = err;
     net_stage(s, "connected", e, 0);
     s->connecting = false;
-    if (e) { s->failed = true; return (int)wsa_error(e); }
+    if (e) { s->failed = true; atomic_store(&s->conn_err, wsa_error(e)); return (int)wsa_error(e); }
     s->connected = true; s->since = now_ns();
     return 0;
 }
@@ -494,14 +525,14 @@ static int connect_try(Sock *s, Addr *a, socklen_t len) {
     bool stream = s->type == SOCK_STREAM;
     if (s->connecting) { int e = connect_poll(s); return e == AGAIN ? WSAEALREADY : e ? e : WSAEISCONN; }
     if (stream && s->connected) return WSAEISCONN;
-    if (s->af != AF_UNIX && (addr_any(a) || !port_of(a))) {
+    if (s->af != AF_UNIX && (addr_any(a) || (!port_of(a) && s->type != SOCK_RAW))) {
         if (stream) return WSAEADDRNOTAVAIL;
         if (addr_any(a)) { struct sockaddr un = { .sa_family = AF_UNSPEC }; connect(s->fd, &un, sizeof un); s->connected = false; return 0; } // bỏ nối UDP
         return WSAEADDRNOTAVAIL;
     }
     u32 no = net_check(a);
     if (no) return (int)no;
-    s->failed = false; atomic_store(&s->so_err, 0);
+    s->failed = false; atomic_store(&s->so_err, 0); atomic_store(&s->conn_err, 0);
     net_stage(s, "connect", s->af, port_of(a));
     int r, again = 1; do r = connect(s->fd, &a->sa, len); while (r && (errno == EINTR || (errno == ECONNABORTED && again--))); // Linux: sau một lần connect hỏng, lần kế tiếp trả ECONNABORTED rồi socket mới dùng lại được; Windows thì dùng lại được ngay
     net_stage(s, "connect_return", r ? errno : 0, 0);
@@ -934,9 +965,10 @@ static u64 open_socket(Cpu *c, int af, int type, int proto, bool overlapped) {
     if (type < 1 || type > 5) return sfail(c, WSAESOCKTNOSUPPORT);
     if (af != AF_UNIX && proto && ((type == SOCK_STREAM && proto != IPPROTO_TCP) || (type == SOCK_DGRAM && proto != IPPROTO_UDP))) return sfail(c, WSAEPROTONOSUPPORT);
     int host = af == WIN_INET6 ? AF_INET6 : af, fd = raw_socket(host, type, proto);
-    if (fd < 0) return sfail(c, type == SOCK_RAW && (errno == EPERM || errno == EPROTONOSUPPORT) ? WSAEACCES : wsa_error(errno));
+    const bool ping = fd < 0 && type == SOCK_RAW && (errno == EPERM || errno == EACCES) && proto == (af == WIN_INET6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP) && (fd = ping_socket(host)) >= 0;
+    if (fd < 0) return sfail(c, type == SOCK_RAW && (errno == EPERM || errno == EACCES || errno == EPROTONOSUPPORT) ? WSAEACCES : wsa_error(errno));
     Sock *s = sock_wrap(fd, host, type, type == SOCK_STREAM ? (af == AF_UNIX ? 0 : IPPROTO_TCP) : type == SOCK_DGRAM ? IPPROTO_UDP : proto);
-    s->overlapped = overlapped;
+    s->overlapped = overlapped; s->ping = ping;
     return sock_publish(c, s);
 }
 F(socket) { return open_socket(c, I32(0), I32(1), I32(2), true); }
@@ -1104,7 +1136,7 @@ static u64 send_simple(Cpu *c, u64 to, int tolen) {
     Sock *s = sock_get(c, arg(c, 0)); struct iovec v = { P(void, 1), U32(2) }; int f; Addr a; socklen_t n = 0; size_t k = 0;
     if (!s) return ERR32;
     u32 e = I32(2) < 0 || !msg_flags(U32(3), &f) ? WSAEOPNOTSUPP : !v.iov_base && v.iov_len ? WSAEFAULT : 0;
-    if (!e && to && (s->type != SOCK_STREAM || !s->connected)) { e = addr_in((void *)to, tolen, &a, &n); if (!e && a.sa.sa_family != s->af) e = WSAEAFNOSUPPORT; if (!e) e = net_check(&a); if (!e && !port_of(&a) && s->af != AF_UNIX) e = WSAEADDRNOTAVAIL; }
+    if (!e && to && (s->type != SOCK_STREAM || !s->connected)) { e = addr_in((void *)to, tolen, &a, &n); if (!e && a.sa.sa_family != s->af) e = WSAEAFNOSUPPORT; if (!e) e = net_check(&a); if (!e && !port_of(&a) && s->af != AF_UNIX && s->type != SOCK_RAW) e = WSAEADDRNOTAVAIL; }
     if (!e) e = do_send(s, &v, 1, f, &a, n, &k);
     obj_put(&s->o);
     return sync_socket_result(c, e, k);
@@ -1463,6 +1495,7 @@ static u32 get_option(Sock *s, int level, int name, u8 *p, i32 *plen) {
                 if (err) return wsa_error(err);
                 v = remember_reset(s, v) ? 0 : (int)wsa_error(v);
             }
+            if (!v) v = (int)atomic_load(&s->conn_err);
             goto out;
         case 0x1008: v = s->type; goto out;
         case 0x2001: case 0x2002: case 0x0040: case 0x3002: case 0x3003: case 0x3005: case 0x3006: case 0x3007: case 0x3008: case 0x7008: goto out;
@@ -2546,7 +2579,87 @@ F(ConvertInterfaceLuidToIndex) { u32 i = (u32)(*P(u64, 0) >> 24 & 0xffffff); if 
 static _Atomic int icmp_refs;
 F(IcmpCreateFile) { atomic_fetch_add(&icmp_refs, 1); return handle_new(event_new(true, false)); }
 F(IcmpCloseHandle) { return handle_close(arg(c, 0)); }
-F(IcmpSendEcho) { return fail0(c, 11010); } // IP_REQ_TIMED_OUT: chưa có socket ICMP
+// Một lượt echo: ổ thô nếu được phép, không thì ổ ping. Trả về mã trạng thái IP_* (11000...) của gói nhận được, hoặc mã lỗi hệ thống (< 11000) khi không gửi được
+typedef struct { Addr from; u32 rtt; u8 ttl, tos, data[65536]; u32 n; } EchoGot;
+static u32 icmp_status(int af, int type, int code) { // loại, mã của gói lỗi ICMP -> IP_*
+    if (af == AF_INET6) return type == 1 ? (code == 0 ? 11002 : code == 4 ? 11005 : 11003) : type == 2 ? 11009 : type == 3 ? 11013 : 11050;
+    return type == 3 ? (code == 0 || code == 6 ? 11002 : code == 2 ? 11004 : code == 3 ? 11005 : code == 4 ? 11009 : 11003) : type == 11 ? (code ? 11014 : 11013) : type == 12 ? 11015 : type == 4 ? 11016 : 11050;
+}
+static u32 icmp_echo(const Addr *to, const u8 *data, u32 n, int ttl, int tos, bool df, u32 timeout, EchoGot *g) {
+    static _Atomic u32 seqs; const int af = to->sa.sa_family, one = 1; const bool six = af == AF_INET6; bool ping = false; memset(g, 0, sizeof *g - sizeof g->data - 8); g->n = 0;
+    int fd = raw_socket(af, SOCK_RAW, six ? IPPROTO_ICMPV6 : IPPROTO_ICMP); if (fd < 0 && (ping = (fd = ping_socket(af)) >= 0)) setsockopt(fd, six ? IPPROTO_IPV6 : IPPROTO_IP, six ? IPV6_RECVERR : IP_RECVERR, &one, sizeof one);
+    if (fd < 0) return 5;
+    if (ttl) setsockopt(fd, six ? IPPROTO_IPV6 : IPPROTO_IP, six ? IPV6_UNICAST_HOPS : IP_TTL, &ttl, sizeof ttl);
+    if (tos && !six) setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof tos);
+    if (!six) { const int d = df ? IP_PMTUDISC_PROBE : IP_PMTUDISC_DONT; setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &d, sizeof d); setsockopt(fd, IPPROTO_IP, IP_RECVTTL, &one, sizeof one); } else setsockopt(fd, IPPROTO_IPV6, IPV6_RECVHOPLIMIT, &one, sizeof one);
+    u8 *b = malloc(65536 + 128); const u32 no = atomic_fetch_add(&seqs, 1); const u16 id = (u16)(getpid() ^ no >> 16), seq = (u16)no; u32 st = 11010; if (!b) { close(fd); return ERR_MEMORY; }
+    b[0] = six ? 128 : 8; b[1] = b[2] = b[3] = 0; put_be16(b + 4, id); put_be16(b + 6, seq); memcpy(b + 8, data, n); if (!six) put_be16(b + 2, inet_sum(b, n + 8));
+    const i64 t0 = now_ns(), until = deadline_ms(timeout); ssize_t r; Addr dst = *to; if (six) dst.in6.sin6_port = 0; else dst.in.sin_port = 0;
+    do r = sendto(fd, b, n + 8, MSG_NOSIGNAL, &dst.sa, six ? sizeof dst.in6 : sizeof dst.in); while (r < 0 && errno == EINTR);
+    if (r < 0) { const int e = errno; close(fd); free(b); return e == EMSGSIZE ? 11009 : e == ENETUNREACH || e == EHOSTUNREACH ? 1231 : e == EACCES || e == EPERM ? 5 : 1214; }
+    for (;;) {
+        struct pollfd p = { fd, POLLIN, 0 }; const int k = poll(&p, 1, left_ms(until)); if (!k) break; if (k < 0) { if (errno == EINTR) continue; st = 11050; break; }
+        char ctl[512]; struct iovec v = { b, 65536 + 128 }; struct msghdr m = { .msg_name = &g->from, .msg_namelen = sizeof g->from, .msg_iov = &v, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof ctl };
+        const bool bad = !(p.revents & POLLIN); r = recvmsg(fd, &m, MSG_DONTWAIT | (bad ? MSG_ERRQUEUE : 0)); if (r < 0) { if (errno == EINTR || errno == EAGAIN || ping) { if (left_ms(until) > 0) continue; break; } st = 11050; break; }
+        g->rtt = (u32)((now_ns() - t0) / 1000000);
+        if (bad) { // ổ ping: gói lỗi nằm trong hàng lỗi, kèm địa chỉ nơi báo
+            struct { u32 no; u8 origin, type, code, pad; u32 info, data; Addr who; } x; bool hit = false;
+            for (struct cmsghdr *q = CMSG_FIRSTHDR(&m); q; q = CMSG_NXTHDR(&m, q)) if ((q->cmsg_level == IPPROTO_IP && q->cmsg_type == IP_RECVERR) || (q->cmsg_level == IPPROTO_IPV6 && q->cmsg_type == IPV6_RECVERR)) { size_t l = q->cmsg_len - CMSG_LEN(0); memset(&x, 0, sizeof x); memcpy(&x, CMSG_DATA(q), l < sizeof x ? l : sizeof x); hit = x.origin == 2 || x.origin == 3; if (x.origin == 1) { st = x.no == EMSGSIZE ? 11009 : 11003; break; } }
+            if (hit) { g->from = x.who; st = icmp_status(af, x.type, x.code); } if (st != 11010) break; continue;
+        }
+        const u8 *q = b; size_t l = (size_t)r; for (struct cmsghdr *w = CMSG_FIRSTHDR(&m); w; w = CMSG_NXTHDR(&m, w)) if ((w->cmsg_level == IPPROTO_IP && w->cmsg_type == IP_TTL) || (w->cmsg_level == IPPROTO_IPV6 && w->cmsg_type == IPV6_HOPLIMIT)) { int t; memcpy(&t, CMSG_DATA(w), 4); g->ttl = (u8)t; }
+        if (!six && !ping) { const size_t h = (size_t)(b[0] & 15) * 4; if (l < h + 8) continue; g->ttl = b[8]; g->tos = b[1]; q += h; l -= h; }
+        if (l < 8) continue;
+        if (q[0] == (six ? 129 : 0)) { if ((!ping && (q[4] << 8 | q[5]) != id) || (q[6] << 8 | q[7]) != seq) continue; g->n = (u32)(l - 8); memcpy(g->data, q + 8, g->n); st = 0; break; }
+        if (six ? q[0] < 128 : q[0] == 3 || q[0] == 4 || q[0] == 11 || q[0] == 12) { // bên trong là đầu IP và 8 byte đầu của gói mình gửi
+            const u8 *in = q + 8; size_t left = l - 8, h = six ? 40 : left ? (size_t)(in[0] & 15) * 4 : 0; if (left < h + 8 || in[h] != (six ? 128 : 8) || (in[h + 4] << 8 | in[h + 5]) != id || (in[h + 6] << 8 | in[h + 7]) != seq) continue;
+            st = icmp_status(af, q[0], q[1]); break;
+        }
+    }
+    close(fd); free(b); return st;
+}
+typedef struct { Addr to; u8 *data; u32 n, cap, timeout; int ttl, tos; bool df, wide; u8 *out; Obj *event, *thread; u64 apc, ctx; } Echo;
+// ICMP_ECHO_REPLY: địa chỉ, trạng thái, thời gian, u16 cỡ, u16 0, *dữ liệu, {u8 ttl, tos, cờ, cỡ tuỳ chọn, *tuỳ chọn}. Bản IPv6: {cổng, flowinfo, địa chỉ, scope} đóng gói 26 byte rồi trạng thái, thời gian; dữ liệu nằm ngay sau
+static u32 echo_run(Echo *e, u32 *err) { // số gói trả lời
+    EchoGot *g = malloc(sizeof *g); if (!g) { *err = ERR_MEMORY; return 0; } const u32 st = icmp_echo(&e->to, e->data, e->n, e->ttl, e->tos, e->df, e->timeout, g); const bool six = e->to.sa.sa_family == AF_INET6; const u32 head = six ? 36 : e->wide ? 40 : 28;
+    if (st && (st < 11000 || st == 11010 || st == 11050)) { *err = st; free(g); return 0; }
+    u32 s2 = st, n = g->n; if (n > e->cap - head) { n = e->cap - head; s2 = 11001; } // IP_BUF_TOO_SMALL
+    u8 *o = e->out; touch(&(struct iovec){ o, head + n }, 1); memset(o, 0, head);
+    if (six) { memcpy(o + 6, &g->from.in6.sin6_addr, 16); memcpy(o + 22, &g->from.in6.sin6_scope_id, 4); memcpy(o + 28, &s2, 4); memcpy(o + 32, &g->rtt, 4); }
+    else {
+        memcpy(o, &g->from.in.sin_addr, 4); memcpy(o + 4, &s2, 4); memcpy(o + 8, &g->rtt, 4); *(u16 *)(o + 12) = (u16)n; const u64 at = (u64)(o + head); u8 *q = o + (e->wide ? 24 : 20);
+        if (e->wide) *(u64 *)(o + 16) = at; else *(u32 *)(o + 16) = (u32)at; q[0] = g->ttl; q[1] = g->tos;
+    }
+    memcpy(o + head, g->data, n); free(g); *err = 0; return 1;
+}
+static void echo_free(Echo *e) { obj_put(e->event); obj_put(e->thread); free(e->data); free(e); }
+static void *echo_thread(void *p) {
+    Echo *e = p; u32 err; const u32 n = echo_run(e, &err);
+    if (!n && e->to.sa.sa_family == AF_INET && e->cap >= 8) { touch(&(struct iovec){ e->out, 8 }, 1); *(u32 *)(e->out + 4) = err; } // IcmpParseReplies đọc lỗi ở đây
+    if (e->apc) thread_queue_apc(e->thread, e->apc, 3, (u64[]){ e->ctx, 0, 0 });
+    if (e->event) completion_event_set(e->event);
+    echo_free(e); return NULL;
+}
+static u64 echo_send(Cpu *c, const Addr *to, u64 ev, u64 apc, u64 ctx, u64 data, u32 n, u64 opt, u64 out, u32 cap, u32 timeout) {
+    const bool six = to->sa.sa_family == AF_INET6; const u32 head = six ? 36 : wow_on ? 28 : 40;
+    if (!out || (n && !data)) return fail0(c, ERR_PARAM);
+    if (cap < head) return fail0(c, ERR_BUFFER);
+    if (n > 65500) return fail0(c, 11009);
+    const u32 no = net_check(to); if (no) return fail0(c, no);
+    Echo *e = calloc(1, sizeof *e); u32 err = 0; if (!e || !(e->data = malloc(n + 1))) { free(e); return fail0(c, ERR_MEMORY); }
+    e->to = *to; memcpy(e->data, (void *)data, n); e->n = n; e->cap = cap; e->timeout = timeout; e->out = (u8 *)out; e->wide = !wow_on; if (opt) { const u8 *o = (u8 *)opt; e->ttl = o[0]; e->tos = o[1]; e->df = o[2] & 2; }
+    if (!ev && !apc) { const u32 r = echo_run(e, &err); echo_free(e); return r ? r : fail0(c, err); }
+    if (ev && !(e->event = completion_event_get(ev))) { echo_free(e); return fail0(c, 6); }
+    if (ev) completion_event_reset(e->event);
+    if (apc) { e->apc = apc; e->ctx = ctx; e->thread = obj_ref(pseudo_thread_obj()); }
+    pthread_t t; if (pthread_create(&t, NULL, echo_thread, e)) { echo_free(e); return fail0(c, ERR_MEMORY); }
+    pthread_detach(t); return fail0(c, ERR_PENDING);
+}
+static Addr addr_v4(u32 ip) { Addr a; memset(&a, 0, sizeof a); a.sa.sa_family = AF_INET; a.in.sin_addr.s_addr = ip; return a; }
+F(IcmpSendEcho) { const Addr a = addr_v4(U32(1)); return echo_send(c, &a, 0, 0, 0, arg(c, 2), U32(3) & 0xffff, arg(c, 4), arg(c, 5), U32(6), U32(7)); }
+F(IcmpSendEcho2) { const Addr a = addr_v4(U32(4)); return echo_send(c, &a, arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 5), U32(6) & 0xffff, arg(c, 7), arg(c, 8), U32(9), U32(10)); }
+F(IcmpSendEcho2Ex) { const Addr a = addr_v4(U32(5)); return echo_send(c, &a, arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 6), U32(7) & 0xffff, arg(c, 8), arg(c, 9), U32(10), U32(11)); }
+F(Icmp6SendEcho2) { Addr a; socklen_t n; const u32 e = arg(c, 5) ? addr_in(P(void, 5), 28, &a, &n) : ERR_PARAM; if (e || a.sa.sa_family != AF_INET6) return fail0(c, ERR_PARAM); return echo_send(c, &a, arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 6), U32(7) & 0xffff, arg(c, 8), arg(c, 9), U32(10), U32(11)); }
 F(NotifyAddrChange) { return arg(c, 0) && arg(c, 1) ? ERR_PENDING : ERR_UNSUPPORTED; } // chưa theo dõi: event sẽ không bao giờ sáng
 F(CancelIPChangeNotify) { return 0; }
 F(NotifyIpInterfaceChange) { if (arg(c, 4)) *P(u64, 4) = 1; return 0; } // (họ, hàm, ngữ cảnh, báo ngay, *handle)
@@ -3534,7 +3647,7 @@ const Api api_net[] = {
 
     I(GetAdaptersAddresses), I(GetAdaptersInfo), I(GetNetworkParams), I(GetBestInterface), I(GetBestInterfaceEx), I(GetIfTable), I(GetIfEntry), I(GetNumberOfInterfaces), I(GetIpAddrTable), I(GetIpForwardTable), I(GetInterfaceInfo), IA(GetTcpTable, empty_table), IA(GetUdpTable, empty_table),
     IA(GetExtendedTcpTable, empty_table), IA(GetExtendedUdpTable, empty_table), IA(GetTcp6Table, empty_table), IA(GetIpNetTable, empty_table), IA(if_nametoindex, if_nametoindex_), IA(if_indextoname, if_indextoname_), I(ConvertInterfaceIndexToLuid), I(ConvertInterfaceLuidToIndex),
-    I(IcmpCreateFile), IA(Icmp6CreateFile, IcmpCreateFile), I(IcmpCloseHandle), I(IcmpSendEcho), IA(IcmpSendEcho2, IcmpSendEcho), IA(IcmpSendEcho2Ex, IcmpSendEcho), IA(Icmp6SendEcho2, IcmpSendEcho), I(NotifyAddrChange), IA(NotifyRouteChange, NotifyAddrChange), I(CancelIPChangeNotify),
+    I(IcmpCreateFile), IA(Icmp6CreateFile, IcmpCreateFile), I(IcmpCloseHandle), I(IcmpSendEcho), I(IcmpSendEcho2), I(IcmpSendEcho2Ex), I(Icmp6SendEcho2), I(NotifyAddrChange), IA(NotifyRouteChange, NotifyAddrChange), I(CancelIPChangeNotify),
     I(NotifyIpInterfaceChange), IA(NotifyUnicastIpAddressChange, NotifyIpInterfaceChange), IA(NotifyRouteChange2, NotifyIpInterfaceChange), I(CancelMibChangeNotify2), IA(GetIfTable2, net_unsupported), IA(GetIfEntry2, net_unsupported), IA(GetIpForwardTable2, net_unsupported), IA(GetUnicastIpAddressTable, net_unsupported),
     IA(GetBestRoute, net_unsupported), IA(GetBestRoute2, net_unsupported), IA(GetTcpStatistics, net_unsupported), IA(GetUdpStatistics, net_unsupported), IA(GetIpStatistics, net_unsupported), IA(SendARP, net_unsupported), IA(GetPerAdapterInfo, net_unsupported), IA(CreateIpForwardEntry, net_unsupported), IA(DeleteIpForwardEntry, net_unsupported), IA(IpReleaseAddress, net_unsupported), IA(IpRenewAddress, net_unsupported),
 

@@ -102,7 +102,12 @@ static Store *store_new(const char *name) {
     }
     return s;
 }
-static u64 store_scoped(Cpu *c, const char *name, u32 scope) {
+static bool store_known(const char *n) { // kho hệ thống Windows luôn có sẵn
+    static const char *const v[] = { "My", "Root", "CA", "Trust", "Disallowed", "AuthRoot", "TrustedPeople", "TrustedPublisher", "TrustedDevices", "SmartCardRoot", "ClientAuthIssuer", "AddressBook", "UserDS", "REQUEST", "ACRS", "Local NonRemovable Certificates", "Remote Desktop", "WindowsServerUpdateServices" };
+    for (size_t i=0;i<sizeof v/sizeof *v;i++) if (!strcasecmp(v[i],n)) return true;
+    return false;
+}
+static u64 store_scoped(Cpu *c, const char *name, u32 scope, bool must) { // must: CERT_STORE_OPEN_EXISTING_FLAG
     const char *b = strrchr(name,'\\');
     if (b) name = b+1;
     if (!*name || strlen(name) >= sizeof(((Store *)0)->name)) return bad(c,INVAL);
@@ -111,6 +116,7 @@ static u64 store_scoped(Cpu *c, const char *name, u32 scope) {
     int i = 0;
     for (; i < STORE_NAMES && named[i]; ++i)
         if (named[i]->scope==scope && !strcasecmp(named[i]->name,name)) { s=named[i]; break; }
+    if (!s && must && !store_known(name)) { pthread_mutex_unlock(&mu); return bad(c,NO_FILE); }
     if (!s) {
         // Only the machine/system view exposes the host trust anchors. A query
         // for group policy or enterprise registry stores must not duplicate
@@ -128,7 +134,7 @@ static u64 store_scoped(Cpu *c, const char *name, u32 scope) {
     if (!h) obj_put(&s->o);
     return h;
 }
-static u64 store_named(Cpu *c, const char *name) { return store_scoped(c,name,0); }
+static u64 store_named(Cpu *c, const char *name) { return store_scoped(c,name,0,false); }
 u64 cert_context_chain(X509 *const *x, int n) {
     if (!x || n<=0) return 0;
     Store *s=store_new(NULL);
@@ -161,7 +167,7 @@ API(crypt32, CertOpenStore) { // (loại, mã, prov, cờ, tham số)
     if (k == 9 || k == 10 || k == 12 || k == 13) {
         u32 scope=U32(3)&0x00ff0000u;
         if (scope==0x20000 || (scope==0x10000 && k<=10)) scope=0;
-        return p ? store_scoped(c,t,scope) : bad(c, INVAL);
+        return p ? store_scoped(c,t,scope,U32(3)&0x4000) : bad(c, INVAL);
     }
     Store *s = store_new(NULL); if (!s) return bad(c,8); s->collection=(k==11); if (k == 7) snprintf(t, sizeof t, "%s", p ? (char *)p : "");
     if (k == 7 || k == 8) { size_t n = 0; u8 *b = read_all(t, &n); if (!b) { obj_put(&s->o); return bad(c, NO_FILE); } int got = load_blob(s, b, n); free(b); if (!got && n) { obj_put(&s->o); return bad(c, BADTAG); } }

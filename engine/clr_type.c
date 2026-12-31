@@ -475,7 +475,7 @@ void cls_members(Class *c) {
                 if (m->hasthis && !strcmp(m->name, ".ctor") && m->sig[1] == 0) c->ctor0 = m;
             }
             c->methods = v; c->nmethods = n; c->has_cctor = c->cctor != NULL;
-            if (c->im->corlib && c->kind == K_DEF && K.a_i4) { extern void clr_overrides(Class *); __atomic_or_fetch(&c->lv_members, 1, __ATOMIC_RELEASE); clr_overrides(c); }
+            if (c->kind == K_DEF && K.a_i4 && (c->im->corlib || (c->im->name && (!strcmp(c->im->name, "System") || !strcmp(c->im->name, "WineMono.Security"))))) { extern void clr_overrides(Class *); __atomic_or_fetch(&c->lv_members, 1, __ATOMIC_RELEASE); clr_overrides(c); }
         } else if (c->kind == K_MDARRAY || c->kind == K_SZARRAY) { // Get, Set, Address, .ctor(độ dài), .ctor(cận dưới, độ dài)
             static const char *const nm[] = { "Get", "Set", "Address", ".ctor", ".ctor" };
             u32 jag = 0; if (c->kind == K_SZARRAY) for (Class *e = c->elem; e->kind == K_SZARRAY; e = e->elem) jag++; // mảng lồng: thêm .ctor tạo sẵn các mảng con
