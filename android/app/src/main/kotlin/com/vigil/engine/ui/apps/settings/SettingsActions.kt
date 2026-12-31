@@ -112,13 +112,10 @@ internal class SettingsActions(private val host: SettingsView) {
         host.load({ components(c, drive) }) { rows ->
             list.removeView(status)
             for ((installed, items) in rows.groupBy { it.installed }) {
-                val group = Group(c)
-                group.header = if (installed) t("Đã cài", "Installed") else t("Có thể cài", "Available")
-                list.addGroup(group)
+                val group = list.settingsGroup(if (installed) t("Đã cài", "Installed") else t("Có thể cài", "Available"))
                 for (state in items) {
                     val p = state.item
-                    val row = Row(c)
-                    row.title = p.title
+                    val row = SettingLine(c, p.title, ::info)
                     val kind = when {
                         state.owned -> t("Vigil đã cài", "Installed by Vigil")
                         installed -> t("Có sẵn trong ổ C", "Already on drive C")
@@ -128,7 +125,7 @@ internal class SettingsActions(private val host: SettingsView) {
                     row.note = "$kind · $use · ≈%.1f MB".format(p.size / 1e6)
                     if (state.owned || !installed && p.data.getString("trang_thai") != "chua_chay") {
                         val verb = if (state.owned) t("Gỡ", "Remove") else t("Cài", "Install")
-                        row.right = PushButton(c, verb).apply {
+                        row.control = PushButton(c, verb).apply {
                             contentDescription = verb + " · " + p.title
                             setOnClickListener {
                                 if (state.owned) confirm(p.title + " · " + drive.title(),
@@ -139,7 +136,7 @@ internal class SettingsActions(private val host: SettingsView) {
                             }
                         }
                     }
-                    group.add(row)
+                    group.addSetting(row)
                 }
             }
         }

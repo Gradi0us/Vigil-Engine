@@ -73,6 +73,6 @@ internal class MenuBand(
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (wash.shader != null) canvas.drawPaint(wash)
+        if (wash.shader != null) canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), wash)
     }
 }
