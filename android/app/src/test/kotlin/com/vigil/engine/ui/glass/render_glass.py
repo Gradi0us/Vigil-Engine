@@ -50,7 +50,7 @@ def sample(a, x, y):
             + (a[j+1,i]*(1-fx)+a[j+1,i+1]*fx)*fy).astype('f')
 
 
-def pane(dst, src, box, radius, blur, gain, rim, bend, solid, shadow, dark):
+def pane(dst, src, box, radius, blur, gain, rim, bend, solid, shadow, dark, *, sidebar=False, panel=False):
     x0,y0,w,h = box
     scale = .5 if blur <= 10 else .25
     density = scale*D
@@ -60,7 +60,10 @@ def pane(dst, src, box, radius, blur, gain, rim, bend, solid, shadow, dark):
     gray = (bg @ np.array([.213,.715,.072],'f'))[...,None]
     bg = array(image(gray+(bg-gray)*gain).filter(ImageFilter.GaussianBlur(.57735*blur*density+.5)))
     opacity = .62*(1+solid*(1-.62**3))
-    if not shadow or h>60:
+    if sidebar:
+        tint = np.array([38,39,43] if dark else [233,234,237], 'f')/255
+        opacity = (208 + int(47*.62**2))/255
+    elif not shadow or h>60:
         probes = bg[round(y0*density):round((y0+h)*density):10,
                     round(x0*density):round((x0+w)*density):10]
         def luma(c):
@@ -110,7 +113,21 @@ def pane(dst, src, box, radius, blur, gain, rim, bend, solid, shadow, dark):
     size = round(w*D), round(h*D)
     mask = Image.new('L',(W,H))
     from PIL import ImageDraw
-    ImageDraw.Draw(mask).rounded_rectangle((left,top,left+size[0]-1,top+size[1]-1), radius*D, fill=255)
+    draw = ImageDraw.Draw(mask)
+    if panel:
+        a = min(radius*1.4*D, min(size)/2)
+        b = a*(.52/1.4)
+        t = np.linspace(0, 1, 64)
+        arc = a*(1-t)**3 + 3*b*t*(1-t)**2
+        dx, dy = size[0]-1, size[1]-1
+        corner = list(zip(arc, arc[::-1]))
+        points = corner + [(y,dy-x) for x,y in corner] + [(dx-x,dy-y) for x,y in corner] + [(dx-y,x) for x,y in corner]
+        draw.polygon([(left+x,top+y) for x,y in points], fill=255)
+        for u,v in [(0,0),(dx,0),(0,dy),(dx,dy)]:
+            assert mask.getpixel((left+u,top+v)) == 0
+        assert mask.getpixel((left+dx//2,top)) == 255
+    else:
+        draw.rounded_rectangle((left,top,left+size[0]-1,top+size[1]-1), radius*D, fill=255)
     if shadow:
         shade = Image.new('L',(W,H))
         shade.paste(mask,(0,round(.32*shadow*D)))
@@ -124,8 +141,8 @@ if __name__ == '__main__':
     image(src).save(OUT/'pattern.png')
     for dark in [True,False]:
         dst = image(src)
-        pane(dst,src,(24,44,150,192),0,24,1.5,0,0,-.55,0,dark)
-        pane(dst,src,(208,52,290,176),20,8,1.6,20,34,-.8,22,dark)
+        pane(dst,src,(24,44,150,192),0,32,.78,0,0,0,0,dark,sidebar=True)
+        pane(dst,src,(208,52,290,176),20,8,1.6,20,34,-.8,22,dark,panel=True)
         pane(dst,src,(532,70,236,144),12,9,1.55,16,28,-.68,22,dark)
         pane(dst,src,(104,276,592,58),22,3.5,1.72,22,38,-1,16,dark)
         name = 'dark' if dark else 'light'

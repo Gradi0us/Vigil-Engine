@@ -69,7 +69,7 @@ internal class AppsApp(a: DesktopActivity) : DesktopApp(a, "start", AppIcon.Kind
         if (!alive) return
         val order = shelf.order
         val sorted = shelf.programs.sortedBy { order.apps.indexOf(it.exe.path).takeIf { n -> n >= 0 } ?: Int.MAX_VALUE }
-        val data = sorted.filter { it.name.contains(query.trim(), true) && (filter == "all" || it.exe.path in order.pins) }
+        val data = sorted.filter { it.matchesTitle(query.trim()) && (filter == "all" || it.exe.path in order.pins) }
         val pages = maxOf(1, (data.size+9)/10)
         page = page.coerceIn(0, pages-1)
         val current = data.drop(10*page).take(10)

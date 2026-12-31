@@ -32,6 +32,17 @@ object Contrast {
             (grey + gain * b).toInt().coerceIn(0, 255)
     }
 
+    internal fun over(base: Int, overlay: Int) = mix(base, overlay, overlay ushr 24)
+
+    /** Dịch màu nhấn về phía trắng hoặc đen vừa đủ, giữ sắc người dùng chọn. */
+    internal fun adjust(color: Int, toward: Int, passes: (Int) -> Boolean): Int {
+        for (step in 0..255 step 5) {
+            val candidate = mix(color, toward, step) or (255 shl 24)
+            if (passes(candidate)) return candidate
+        }
+        return toward
+    }
+
     fun alpha(text: Int, tint: Int, requested: Int, samples: IntArray): Int {
         val foreground = luminance(text)
         var low = requested.coerceIn(0, 255)

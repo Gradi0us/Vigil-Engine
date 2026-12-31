@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.os.Build
 import android.view.ViewTreeObserver
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import com.vigil.engine.Store
 import com.vigil.engine.ui.theme.Dim
@@ -24,8 +25,9 @@ class GlassStyle(
     internal val scale = if (blur <= 10f) .5f else .25f
 
     internal fun opacity(amount: Float): Int {
-        // Giữ hai đầu của thanh chỉnh. Mức mặc định 62% chỉ phủ nhẹ.
         val v = amount.coerceIn(0f, 1f)
+        // Sàn cố định cho cả ảnh trắng và đen, kể cả khi kéo cửa sổ qua vùng chói.
+        if (this === SIDEBAR) return SIDEBAR_MIN + ((255 - SIDEBAR_MIN) * v * v).toInt()
         return (255 * v * (1 + solid * (1 - v * v * v))).toInt().coerceIn(0, 255)
     }
 
@@ -34,7 +36,8 @@ class GlassStyle(
         val MENU_BAR = GlassStyle(0f, 0f, 1f, 0f, 0f, -1f, 0f)
         val MENU = GlassStyle(Dim.MENU_R, 9f, 1.55f, Dim.WINDOW_R, 28f, -.68f, Dim.DOCK_R)
         val PANEL = GlassStyle(Dim.HIT / 2, 8f, 1.6f, Dim.HIT / 2, 34f, -.8f, Dim.DOCK_R)
-        val SIDEBAR = GlassStyle(0f, 24f, 1.5f, 0f, 0f, -.55f, 0f)
+        internal const val SIDEBAR_MIN = 208
+        val SIDEBAR = GlassStyle(0f, 32f, .78f, 0f, 0f, 0f, 0f)
         val TOOLBAR = GlassStyle(0f, 10f, 1.5f, 0f, 0f, -.65f, 0f)
         val KNOB = GlassStyle(Dim.HIT, 2f, 1.65f, Dim.LIGHT_GAP, Dim.MENU_R, -1f, Dim.LIGHT_GAP / 2, false)
     }
@@ -53,7 +56,7 @@ open class GlassPane(c: Context, val glass: GlassStyle, vararg val behind: Backd
     private var palette = Ui.colors(c)
     private var amount = Ui.glassAmount(c)
     private val finish = GlassFinish(glass, palette, resources.displayMetrics.density)
-    private val probe = if (glass.text) TintProbe() else null
+    private val probe = if (glass.text && glass !== GlassStyle.SIDEBAR) TintProbe() else null
     private var opacity = 255
     private var version = -1
     private var dirty = true
@@ -172,18 +175,39 @@ open class GlassPane(c: Context, val glass: GlassStyle, vararg val behind: Backd
         }
     }
 
+    private fun outline(r: RectF, k: Float) {
+        shape.rewind()
+        if (glass !== GlassStyle.PANEL || k == 0f) {
+            shape.addRoundRect(r, k, k, Path.Direction.CW)
+            return
+        }
+        // Cùng tiếp tuyến với WidgetTile. Giới hạn để hai góc không giao nhau.
+        val a = minOf(k * 1.4f, minOf(r.width(), r.height()) / 2)
+        val b = a * (.52f / 1.4f)
+        with(r) {
+            shape.moveTo(left + a, top)
+            shape.lineTo(right - a, top)
+            shape.cubicTo(right - b, top, right, top + b, right, top + a)
+            shape.lineTo(right, bottom - a)
+            shape.cubicTo(right, bottom - b, right - b, bottom, right - a, bottom)
+            shape.lineTo(left + a, bottom)
+            shape.cubicTo(left + b, bottom, left, bottom - b, left, bottom - a)
+            shape.lineTo(left, top + a)
+            shape.cubicTo(left, top + b, left + b, top, left + a, top)
+            shape.close()
+        }
+    }
+
     // Vẽ bóng cùng lượt với kính để giữ thứ tự con. Cắt cả nội dung và lớp tiêu điểm.
     override fun draw(canvas: Canvas) {
         val r = bounds()
         if (r.isEmpty) return
         val k = corner(r)
-        finish.shadow(canvas, r, k)
+        if (k > 0f || glass.shadow > 0f) outline(r, k)
+        // Khi cha cắt đúng khung, bóng ngoài chỉ còn bốn góc vuông.
+        if (r != full || (parent as? ViewGroup)?.clipChildren != true) finish.shadow(canvas, shape)
         canvas.save()
-        if (k > 0f) {
-            shape.rewind()
-            shape.addRoundRect(r, k, k, Path.Direction.CW)
-            canvas.clipPath(shape)
-        } else canvas.clipRect(r)
+        if (k > 0f) canvas.clipPath(shape) else canvas.clipRect(r)
         super.draw(canvas)
         canvas.restore()
     }
@@ -200,7 +224,7 @@ open class GlassPane(c: Context, val glass: GlassStyle, vararg val behind: Backd
             finish.bar(canvas, r, opacity)
             return
         }
-        paint.color = palette.glass
+        paint.color = if (glass === GlassStyle.SIDEBAR) palette.sidebar else palette.glass
         paint.alpha = opacity
         if (Build.VERSION.SDK_INT >= 31 && effects != null && level != GlassTier.BITMAP) {
             if (effects.draw(canvas, this, source, r, k, press, level, refresh, palette.window, paint)) return

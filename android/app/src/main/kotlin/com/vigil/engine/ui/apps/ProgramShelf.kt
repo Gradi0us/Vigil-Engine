@@ -113,20 +113,25 @@ internal class ProgramShelf(val a: DesktopActivity, state: Bundle?) {
         }
     }
     fun icon(p: Program, view: ImageView, cover: Boolean = false) {
-        val key = (if (cover) "cover:" else "icon:") + p.exe.path
+        val key = imageKey(p, cover)
         view.tag = key
         val had = pics.get(key)
         view.setImageBitmap(had)
         if (had != null || !images.active) return
         val ref = WeakReference(view)
         val job = images.job
-        val size = Ui.px(a, if (cover) 144 else 64).coerceAtMost(512)
+        val size = Ui.px(a, if (cover) 144 else 64).coerceIn(2, 512)
         val dark = Ui.dark(a)
         images.execute {
             if (ref.get() == null) return@execute
-            val b = pics.get(key) ?: Covers.picture(a, p, size)?.let {
-                if (cover) it else AppIcon.plate(it, size, dark)
-            } ?: Tile.letter(p.name, size)
+            val b = pics.get(key) ?: run {
+                val image = Covers.picture(a, p, size)
+                when {
+                    cover -> GameArt.cover(p.displayTitle, image, size, Ui.face(a, 600))
+                    image != null -> AppIcon.plate(image, size, dark)
+                    else -> AppIcon.letter(p.displayTitle, size, dark, Ui.face(a, 600))
+                }
+            }
             a.runOnUiThread {
                 val target = ref.get() ?: return@runOnUiThread
                 if (images.active && images.job === job && target.tag == key) {
@@ -136,8 +141,11 @@ internal class ProgramShelf(val a: DesktopActivity, state: Bundle?) {
             }
         }
     }
+    private fun imageKey(p: Program, cover: Boolean) =
+        (if (cover) "cover:" else "icon:") + p.library + ":" + p.name + "\u0000" + p.exe.path
+
     fun pinShortcut(p: Program) {
-        if (!PinnedGame.pin(a, p, pics.get("cover:" + p.exe.path) ?: pics.get("icon:" + p.exe.path))) {
+        if (!PinnedGame.pin(a, p, pics.get(imageKey(p, false)) ?: pics.get(imageKey(p, true)))) {
             a.toast(t("Không tạo được lối tắt", "Could not create shortcut"))
         }
     }

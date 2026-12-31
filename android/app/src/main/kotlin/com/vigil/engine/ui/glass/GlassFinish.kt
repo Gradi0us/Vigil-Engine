@@ -3,6 +3,7 @@ package com.vigil.engine.ui.glass
 import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import com.vigil.engine.ui.theme.Dim
@@ -22,7 +23,7 @@ internal class GlassFinish(private val style: GlassStyle, palette: Palette, priv
         dark = palette.scrim
         val depth = style.shadow * unit
         if (depth > 0f) {
-            cast.color = palette.window
+            cast.color = android.graphics.Color.BLACK
             cast.setShadowLayer(depth, 0f, depth * .32f, dark)
         }
         if (style === GlassStyle.MENU_BAR) {
@@ -37,8 +38,13 @@ internal class GlassFinish(private val style: GlassStyle, palette: Palette, priv
         }
     }
 
-    fun shadow(canvas: Canvas, r: RectF, radius: Float) {
-        if (style.shadow > 0f) canvas.drawRoundRect(r, radius, radius, cast)
+    fun shadow(canvas: Canvas, shape: Path) {
+        if (style.shadow <= 0f) return
+        // Chỉ giữ phần mờ ngoài đường bao. Không để lớp màu đặc lót dưới mép kính.
+        canvas.save()
+        canvas.clipOutPath(shape)
+        canvas.drawPath(shape, cast)
+        canvas.restore()
     }
 
     fun bar(canvas: Canvas, r: RectF, opacity: Int) {
