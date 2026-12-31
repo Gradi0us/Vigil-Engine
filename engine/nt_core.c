@@ -1881,6 +1881,31 @@ static void mkdirs(const char *host) {
     for (char *p = b + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(b, 0777); *p = '/'; }
     mkdir(b, 0777);
 }
+// Bộ chạy .NET (Wine Mono) dùng chung cho mọi ổ C: VIGIL_MONO là thư mục đã giải nén trên máy. Ổ C chưa có C:\windows\mono\mono-2.0 thì nối tới đó
+// thay vì chép 96 MB vào từng ổ. Thư mục thật do người dùng tự đặt thì giữ nguyên; liên kết của bản cũ thì trỏ lại.
+static char mono_real[PATH_MAX]; // đích thật của liên kết, để path_win trả về đường dẫn trên ổ C
+static bool mono_valid(const char *dir) {
+    static const char *const need[] = { "bin/libmono-2.0-x86_64.dll", "bin/libmono-2.0-x86.dll", "lib/mono/4.5/mscorlib.dll", "etc/mono/4.5/machine.config" };
+    char b[PMAX]; struct stat st;
+    for (size_t i = 0; i < sizeof need / sizeof *need; i++) if (snprintf(b, sizeof b, "%s/%s", dir, need[i]) >= (int)sizeof b || stat(b, &st) || !S_ISREG(st.st_mode)) return false;
+    return true;
+}
+static void mono_link(void) {
+    const char *e = getenv("VIGIL_MONO");
+    char at[PMAX], tmp[PMAX + 32], want[PATH_MAX], now[PATH_MAX]; struct stat st;
+    snprintf(at, sizeof at, "%s/Windows/mono/mono-2.0", vg_root);
+    const bool here = !lstat(at, &st);
+    if (here && !S_ISLNK(st.st_mode)) return;
+    if (e && *e) {
+        if (!realpath(e, want) || !mono_valid(want)) fprintf(stderr, "vigil: VIGIL_MONO không phải bộ Wine Mono đủ tệp: %s\n", e);
+        else if (!here || !realpath(at, now) || strcmp(now, want)) { // đổi tên đè lên để tiến trình khác luôn thấy một liên kết nguyên vẹn
+            snprintf(tmp, sizeof tmp, "%s/Windows/mono", vg_root); mkdirs(tmp);
+            snprintf(tmp, sizeof tmp, "%s.%d", at, (int)getpid()); unlink(tmp);
+            if (symlink(want, tmp) || rename(tmp, at)) { fprintf(stderr, "vigil: không nối được Wine Mono vào ổ C: %s\n", strerror(errno)); unlink(tmp); }
+        }
+    }
+    if (lstat(at, &st) || !S_ISLNK(st.st_mode) || !realpath(at, mono_real)) mono_real[0] = 0;
+}
 static void stubs_make(void); // nt_core_shell.h
 static void root_setup(void) {
     static const char *const dirs[] = { "Windows/System32/drivers/etc", "Windows/System32/wbem", "Windows/SysWOW64", "Windows/Temp", "Windows/Fonts", "Program Files/Common Files", "Program Files (x86)/Common Files", "ProgramData",
@@ -1898,6 +1923,7 @@ static void root_setup(void) {
     snprintf(ini, sizeof ini, "%s/Windows/win.ini", vg_root);
     int fd = open(ini, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
     if (fd >= 0) close(fd);
+    mono_link();
     stubs_make();
 }
 static const char *root_dir(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, root_setup); return vg_root; }
@@ -1924,6 +1950,7 @@ void path_win(const char *host, char *out, size_t cap) {
     const char *root = root_dir();
     if (!real[0]) { char t[PATH_MAX]; snprintf(real, sizeof real, "%s", realpath(root, t) ? t : root); }
     if (under(host, root, &n) || under(host, real, &n)) snprintf(out, cap, "C:%s", host[n] ? host + n : "/");
+    else if (under(host, mono_real, &n)) snprintf(out, cap, "C:/Windows/mono/mono-2.0%s", host + n);
     else {
         static pthread_once_t once = PTHREAD_ONCE_INIT;
         pthread_once(&once, resolve_external_game);
