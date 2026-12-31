@@ -1,8 +1,14 @@
 // DLL đi kèm loader__export: xuất theo tên, theo số, chuyển tiếp, dữ liệu; EXE nhập tĩnh từ đây
 #include <windows.h>
+#ifdef _M_IX86   // x86: tên trong tệp đối tượng có dấu gạch dưới
+#pragma comment(linker, "/EXPORT:ex_ord=_ex_ord,@7,NONAME")
+#pragma comment(linker, "/EXPORT:ex_named_ord=_ex_named_ord,@9")
+#pragma comment(linker, "/EXPORT:ex_alias=_ex_plain")
+#else
 #pragma comment(linker, "/EXPORT:ex_ord,@7,NONAME")
 #pragma comment(linker, "/EXPORT:ex_named_ord,@9")
 #pragma comment(linker, "/EXPORT:ex_alias=ex_plain")
+#endif
 #pragma comment(linker, "/EXPORT:ex_fwd=kernel32.GetTickCount")
 #pragma comment(linker, "/EXPORT:ex_fwd_nt=ntdll.RtlGetLastWin32Error")
 #pragma comment(linker, "/EXPORT:ex_fwd_ord=ws2_32.#111")

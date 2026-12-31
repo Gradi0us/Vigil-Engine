@@ -3,6 +3,7 @@
 #define INITGUID
 #include "../probe.h"
 #include <shlobj.h>
+#include <knownfolders.h>
 #include <shlwapi.h>
 #include <shellapi.h>
 #pragma comment(lib, "ole32.lib")

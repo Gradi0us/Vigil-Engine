@@ -3,6 +3,7 @@
 #define INITGUID
 #include "../probe.h"
 #include <objbase.h>
+#include <cguid.h>
 #include <ole2.h>
 #include <shlobj.h>
 #pragma comment(lib, "ole32.lib")

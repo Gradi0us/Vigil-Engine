@@ -10,6 +10,7 @@ cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $Arch > nul && set" | ForEach-O
 $dir = New-Item -ItemType Directory -Force (Join-Path $Out $Arch)
 $obj = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP "obj-$Arch")
 $fail = @()
+$libdir = New-Item -ItemType Directory -Force (Join-Path $obj 'lib') # thư viện nhập của DLL đi kèm, tách khỏi .lib do EXE tự sinh
 
 function Build([string]$src, [string]$name, [string[]]$extra, [string[]]$link) {
     $o = New-Item -ItemType Directory -Force (Join-Path $obj $name)
@@ -25,13 +26,14 @@ function LinkArgs([string]$src) {
 $probes = Join-Path $here 'probes'
 Get-ChildItem $probes -Filter *.dll.c | ForEach-Object {
     $base = $_.Name -replace '\.dll\.c$', ''
-    Build $_.FullName "$base.dll" @('/MT', '/LD') (@("/IMPLIB:$dir\$base.lib") + (LinkArgs $_.FullName))
+    Build $_.FullName "$base.dll" @('/MT', '/LD') (@("/IMPLIB:$libdir\$base.lib") + (LinkArgs $_.FullName))
 }
 Get-ChildItem $probes -File | Where-Object { ($_.Extension -eq '.c' -or $_.Extension -eq '.cpp') -and $_.Name -notlike '*.dll.c' } | ForEach-Object {
     $base = $_.BaseName
     $cpp = @(); if ($_.Extension -eq '.cpp') { $cpp = @('/std:c++20', '/EHsc') }
     $link = LinkArgs $_.FullName
-    if (Test-Path "$dir\$base.lib") { $link += "$dir\$base.lib" }
+    $link += "/LIBPATH:$libdir"; $link += "/IMPLIB:$obj\$base-exe.lib"
+    if (Test-Path "$libdir\$base.lib") { $link += "$libdir\$base.lib" }
     Build $_.FullName "$base.exe" (@('/MT') + $cpp) $link
     # Bản nối CRT động (/MD): cách duy nhất đo CRT và xử lý ngoại lệ C++ của chính engine
     if ($_.Name -in 'cpu__crt_format.c', 'cpu__crt_misc.c', 'cpu__cxx_eh.cpp', 'cpu__cxx_std.cpp') {

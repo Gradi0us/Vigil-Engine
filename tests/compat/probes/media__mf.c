@@ -7,6 +7,7 @@
 #include <mfreadwrite.h>
 #include <mferror.h>
 #include <mftransform.h>
+#include <cguid.h>
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "mfplat.lib")

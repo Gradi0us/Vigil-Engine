@@ -44,6 +44,11 @@ jobs:
         shell: pwsh
       - uses: actions/upload-artifact@v4
         with: { name: win11, path: out/win11, retention-days: 14 }
+      - name: In đáp án ra nhật ký (để đối chiếu lại ở máy khác; giải bằng base64 -d | tar xJ)
+        run: |
+          tar -C out -cJf out/win11.tar.xz win11
+          echo '-----BEGIN ORACLE-----'; base64 -w 200 out/win11.tar.xz; echo '-----END ORACLE-----'
+        shell: bash
 
   vigil:
     needs: windows11
@@ -77,6 +82,8 @@ jobs:
             cat out/report-$b.md >> $GITHUB_STEP_SUMMARY
           done
           sed -n '/| Bộ dò/,$p' out/report-head.md
+          tar -cJf out/result.tar.xz -C out report-main.md report-head.md diff-main.txt diff-head.txt
+          echo '-----BEGIN RESULT-----'; base64 -w 200 out/result.tar.xz; echo '-----END RESULT-----'
       - uses: actions/upload-artifact@v4
         if: always()
         with:
