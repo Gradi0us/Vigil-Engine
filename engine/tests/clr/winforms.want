@@ -8,6 +8,7 @@ hahi||ho| 4
 True 12
 1 2 C
 C
+True
 {X=5,Y=7} {Width=32, Height=32}
 True
 stream
@@ -15,4 +16,7 @@ xin chào False
 {\rtf1 a} a True
 n -3 []
 False
+13 20 2355
+{Width=0, Height=21} {Width=96, Height=21}
+abc
 #thoát 0

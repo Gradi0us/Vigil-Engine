@@ -36,6 +36,7 @@ static class P {
             l.Columns[0].Width = 100; l.Items[1].Focused = true; l.Items[1].Selected = true; l.Items.RemoveAt(1);
             Console.WriteLine("{0} {1} {2}", width, sel, l.FocusedItem == null ? "không" : l.FocusedItem.Text);
             l.Items[2].Focused = true; l.Items.RemoveAt(2); Console.WriteLine(l.FocusedItem == null ? "không" : l.FocusedItem.Text);
+            l.Columns[0].Width = 10; l.Columns.Add("hai").Width = -2; Console.WriteLine(l.Columns[1].Width == l.ClientSize.Width - 10); // cột cuối lấp hết chỗ trống
         }
     }
     static byte[] Cur() { // con trỏ 32x32 1 bit, điểm nóng 5,7
@@ -57,5 +58,10 @@ static class P {
         Clipboard.SetData("Vigil.Thing", new Thing { Name = "n", Id = -3 }); var t = (Thing)Clipboard.GetData("Vigil.Thing"); Console.WriteLine("{0} {1} [{2}]", t.Name, t.Id, Clipboard.GetText());
         Clipboard.Clear(); Console.WriteLine(Clipboard.ContainsText());
     }
-    [STAThread] static void Main() { Mdi(); Text(); List(); Cursors_(); Clip(); }
+    static void Sizes() { // số đo phông mặc định và thẻ rỗng
+        Console.WriteLine("{0} {1} {2}", Control.DefaultFont.Height, new TextBox().PreferredHeight, new System.Drawing.Font("Arial", 10).FontFamily.GetLineSpacing(0));
+        var t = new TabControl { SizeMode = TabSizeMode.Fixed }; t.CreateControl(); Console.Write("{0} ", t.ItemSize); t.TabPages.Add("A"); Console.WriteLine(t.ItemSize);
+        var b = new ComboBox(); using (var f = new Form()) { f.Controls.Add(b); b.Text = "abc"; f.Show(); Console.WriteLine(b.SelectedText); }
+    }
+    [STAThread] static void Main() { Mdi(); Text(); List(); Cursors_(); Clip(); Sizes(); }
 }
