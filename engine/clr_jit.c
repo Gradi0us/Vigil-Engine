@@ -236,6 +236,7 @@ static void yield_to(u32 *stub, u32 k) { movp(0, &I[k]); b_to(stub); }
 static void jump_to(u32 *site, u32 k) { if (nfw == cfw) { cfw = cfw * 2 + 64; fw = realloc(fw, cfw * sizeof *fw); } fw[nfw++] = (Fw){ site, k }; }
 static void save_ip(u32 k) { movp(16, &I[k]); mem(0, false, 16, FR, offsetof(Frame, ip)); }
 static void ccall(const void *f) { movp(16, f); w(0xd63f0000 | 16u << 5); }
+static void rawptr(int x) { shi(8, 1, 3, x, 16); raw(cb(8, false, 3)); } // con trỏ rỗng hay nằm trong 64 KB đầu (p[2].b với p rỗng): nhường để ném NullReferenceException, như BASE của vòng thông dịch
 static void lda(int d, i32 off) { addi(8, d, FP, off); }
 
 // ---- hàm C phụ ----
@@ -370,16 +371,16 @@ static void emit_one(u32 k, const Scan *sc) {
     case OP_CONVO: if (sc->x == X_NONE) { if ((b & 0xff) == ET_I4) { const int x = useg(8, a, 0); w(0xeb20c01fu | (u32)x << 16 | (u32)x << 5); raw(bc(NE)); const int r = defg(8, d, 2); mov(4, r, x); fing(8, d, r); } else { const int x = useg(4, a, 0), r = defg(8, d, 2); if (b >> 8 & 1) mov(4, r, x); else w(0x93407c00u | (u32)x << 5 | (u32)r); fing(8, d, r); } return; }
         { const int x = useg(8, a, 1); mov(8, 1, x); sync_all(); save_ip(k); movi(2, (u32)b); lda(3, d); mov(8, 0, TH); ccall(h_convo); return; }
     case OP_IDX8: { const int x = useg(8, a, 0); movi(1, 0x7fffffff); r3(0xeb00001f, 0, x, 1); const int r = defg(4, d, 2); w(0x5a9f0000u | (u32)LS << 12 | (u32)x << 5 | (u32)r); fing(4, d, r); return; } // csinv r, x, wzr, ls
-    case OP_LD_I1: case OP_LD_U1: case OP_LD_I2: case OP_LD_U2: { const int x = useg(8, a, 0); raw(cb(8, false, x)); const int r = defg(4, d, 2); mem(op == OP_LD_I1 ? 4 : op == OP_LD_U1 ? 5 : op == OP_LD_I2 ? 6 : 7, true, r, x, b); fing(4, d, r); return; }
-    case OP_LD4: { const int x = useg(8, a, 0); raw(cb(8, false, x)); LDX(2, 3, 4, x, b); return; } case OP_LD8: { const int x = useg(8, a, 0); raw(cb(8, false, x)); LDX(0, 1, 8, x, b); return; }
+    case OP_LD_I1: case OP_LD_U1: case OP_LD_I2: case OP_LD_U2: { const int x = useg(8, a, 0); rawptr(x); const int r = defg(4, d, 2); mem(op == OP_LD_I1 ? 4 : op == OP_LD_U1 ? 5 : op == OP_LD_I2 ? 6 : 7, true, r, x, b); fing(4, d, r); return; }
+    case OP_LD4: { const int x = useg(8, a, 0); rawptr(x); LDX(2, 3, 4, x, b); return; } case OP_LD8: { const int x = useg(8, a, 0); rawptr(x); LDX(0, 1, 8, x, b); return; }
     case OP_LDLEN: case OP_STRLEN: { const int x = useg(8, a, 0); raw(cb(8, false, x)); const int r = defg(4, d, 2); mem(2, true, r, x, 16); fing(4, d, r); return; }
-    case OP_LD16: case OP_LDV: { int x = useg(8, a, 0); raw(cb(8, false, x)); if (sc->x == X_CCALL) { addi(8, 1, x, b); sync_all(); lda(0, d); movi(2, q->u); ccall(memmove); return; } if (x != 0) { mov(8, 0, x); x = 0; } copy_out(x, b, d, op == OP_LD16 ? 16 : (u32)q->u, true); return; }
-    case OP_ST1: case OP_ST2: { const int x = useg(8, a, 0), y = useg(4, b, 1); raw(cb(8, false, x)); mem(op == OP_ST1 ? 5 : 7, false, y, x, d); return; }
-    case OP_ST4: case OP_ST8: { const int x = useg(8, a, 0), z = op == OP_ST8 ? 8 : 4; raw(cb(8, false, x)); if (reg_of(b) >= NG) mem(z == 8 ? 1 : 3, false, usef(z, b, 1), x, d); else mem(z == 8 ? 0 : 2, false, useg(z, b, 1), x, d); return; }
-    case OP_STREF: { const int x = useg(8, a, 0), y = useg(8, b, 1); raw(cb(8, false, x)); int r = x; if (d) { addi(8, 2, x, d); r = 2; } w(0xc89ffc00u | (u32)r << 5 | (u32)y); return; }
-    case OP_ST16: case OP_STV: { const int x = useg(8, a, 0); raw(cb(8, false, x)); if (sc->x == X_CCALL) { addi(8, 0, x, d); sync_all(); lda(1, b); movi(2, q->u); ccall(memmove); return; } copy_out(x, d, b, op == OP_ST16 ? 16 : (u32)q->u, false); return; }
-    case OP_ZEROM: { const int x = useg(8, a, 0); raw(cb(8, false, x)); if (sc->x == X_CCALL) { mov(8, 0, x); sync_all(); movi(1, 0); movi(2, (u32)b); ccall(memset); return; } u32 i = 0; for (; i + 8 <= (u32)b; i += 8) mem(0, false, ZR, x, i); for (; i < (u32)b; i++) mem(5, false, ZR, x, i); return; }
-    case OP_LDFLDA: { const int x = useg(8, a, 0); raw(cb(8, false, x)); const int r = defg(8, d, 2); addi(8, r, x, b); fing(8, d, r); return; }
+    case OP_LD16: case OP_LDV: { int x = useg(8, a, 0); rawptr(x); if (sc->x == X_CCALL) { addi(8, 1, x, b); sync_all(); lda(0, d); movi(2, q->u); ccall(memmove); return; } if (x != 0) { mov(8, 0, x); x = 0; } copy_out(x, b, d, op == OP_LD16 ? 16 : (u32)q->u, true); return; }
+    case OP_ST1: case OP_ST2: { const int x = useg(8, a, 0), y = useg(4, b, 1); rawptr(x); mem(op == OP_ST1 ? 5 : 7, false, y, x, d); return; }
+    case OP_ST4: case OP_ST8: { const int x = useg(8, a, 0), z = op == OP_ST8 ? 8 : 4; rawptr(x); if (reg_of(b) >= NG) mem(z == 8 ? 1 : 3, false, usef(z, b, 1), x, d); else mem(z == 8 ? 0 : 2, false, useg(z, b, 1), x, d); return; }
+    case OP_STREF: { const int x = useg(8, a, 0), y = useg(8, b, 1); rawptr(x); int r = x; if (d) { addi(8, 2, x, d); r = 2; } w(0xc89ffc00u | (u32)r << 5 | (u32)y); return; }
+    case OP_ST16: case OP_STV: { const int x = useg(8, a, 0); rawptr(x); if (sc->x == X_CCALL) { addi(8, 0, x, d); sync_all(); lda(1, b); movi(2, q->u); ccall(memmove); return; } copy_out(x, d, b, op == OP_ST16 ? 16 : (u32)q->u, false); return; }
+    case OP_ZEROM: { const int x = useg(8, a, 0); rawptr(x); if (sc->x == X_CCALL) { mov(8, 0, x); sync_all(); movi(1, 0); movi(2, (u32)b); ccall(memset); return; } u32 i = 0; for (; i + 8 <= (u32)b; i += 8) mem(0, false, ZR, x, i); for (; i < (u32)b; i++) mem(5, false, ZR, x, i); return; }
+    case OP_LDFLDA: { const int x = useg(8, a, 0); rawptr(x); const int r = defg(8, d, 2); addi(8, r, x, b); fing(8, d, r); return; }
     case OP_LDS_I1: case OP_LDS_U1: case OP_LDS_I2: case OP_LDS_U2: { movp(1, q->p); const int r = defg(4, d, 2); mem(op == OP_LDS_I1 ? 4 : op == OP_LDS_U1 ? 5 : op == OP_LDS_I2 ? 6 : 7, true, r, 1, 0); fing(4, d, r); return; }
     case OP_LDS4: movp(1, q->p); LDX(2, 3, 4, 1, 0); return; case OP_LDS8: movp(1, q->p); LDX(0, 1, 8, 1, 0); return;
     case OP_STS1: case OP_STS2: { const int x = useg(4, a, 0); movp(1, q->p); mem(op == OP_STS1 ? 5 : 7, false, x, 1, 0); return; } case OP_STS4: movp(1, q->p); if (reg_of(a) >= NG) mem(3, false, usef(4, a, 0), 1, 0); else mem(2, false, useg(4, a, 0), 1, 0); return;
@@ -412,7 +413,7 @@ static void emit_one(u32 k, const Scan *sc) {
     case OP_FENCE: w(b ? 0xd5033abf : 0xd5033bbf); return; // dmb ishst, dmb ish
     case OP_MIN4: case OP_MAX4: { const int x = useg(4, a, 0), y = useg(4, b, 1), r = defg(4, d, 2); r3(0x6b00001f, 0, x, y); w(0x1a800000u | (u32)y << 16 | (u32)(op == OP_MIN4 ? LT : GT) << 12 | (u32)x << 5 | (u32)r); fing(4, d, r); return; }
     case OP_XADD4: case OP_XADD8: case OP_XCHG4: case OP_XCHG8: case OP_CMPXCHG4: case OP_CMPXCHG8: { // ldaxr, stlxr; dmb cho đúng thứ tự như lệnh LOCK
-        const int z = op == OP_XADD8 || op == OP_XCHG8 || op == OP_CMPXCHG8 ? 8 : 4; const u32 s8 = z == 8 ? 1u << 30 : 0; const bool cx = op == OP_CMPXCHG4 || op == OP_CMPXCHG8; const int x = useg(8, a, 0), y = useg(z, b, 1), c = cx ? useg(z, (i32)q->i, 4) : 0; raw(cb(8, false, x));
+        const int z = op == OP_XADD8 || op == OP_XCHG8 || op == OP_CMPXCHG8 ? 8 : 4; const u32 s8 = z == 8 ? 1u << 30 : 0; const bool cx = op == OP_CMPXCHG4 || op == OP_CMPXCHG8; const int x = useg(8, a, 0), y = useg(z, b, 1), c = cx ? useg(z, (i32)q->i, 4) : 0; rawptr(x);
         u32 *top = ep; w(0x885ffc00u | s8 | (u32)x << 5 | 2); int v = y; u32 *out = NULL; if (cx) { r3(0x6b00001f | SF(z), 0, 2, c); out = bc(NE); } else if (op == OP_XADD4 || op == OP_XADD8) { r3(0x0b000000 | SF(z), 3, 2, y); v = 3; }
         w(0x8800fc00u | s8 | 16u << 16 | (u32)x << 5 | (u32)v); set_at(cb(4, true, 16), top); if (out) here(out); w(0xd5033bbf); fing(z, d, v == 3 ? 3 : 2); return; }
     case OP_GETTYPE: { const int x = useg(8, a, 0); raw(cb(8, false, x)); mem(0, true, 3, x, 0); mem(0, true, 3, 3, offsetof(Class, type_obj)); raw(cb(8, false, 3)); fing(8, d, 3); return; }
