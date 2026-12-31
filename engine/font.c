@@ -1095,7 +1095,11 @@ static void vfont_fill(FontFace *f, const struct Subst *b, VFont *o) {
     for (int i = 0; i < face_n && faces[i] != f; i++) if (faces[i]->file == f->file) o->index++;
     face_measure(f);
     o->asc = f->win_asc; o->desc = f->win_desc; o->gap = MAX(f->gap - (f->win_asc + f->win_desc - f->asc - f->desc), 0); o->xh = f->zone[1]; o->cap = f->zone[2]; o->under_y = f->under_y; o->under_h = f->under_h; o->strike_y = f->strike_y; o->strike_h = f->strike_h; o->wide = 1;
-    if (b) { o->asc = (int)lround(b->asc * o->upem / 2048.); o->desc = (int)lround(b->desc * o->upem / 2048.); o->gap = 0; o->wide = (float)b->wide / 100; }
+    if (b) { o->asc = (int)lround(b->asc * o->upem / 2048.); o->desc = (int)lround(b->desc * o->upem / 2048.); o->gap = 0; o->wide = (float)b->wide / 100;
+        // số đo thiết kế mà GDI+ và DirectWrite đọc khác số đo GDI ở vài phông: khoảng cách dòng của Arial, Times New Roman; Microsoft Sans Serif có bảng VDMX riêng cho GDI
+        static const struct { const char *name; i16 asc, desc, gap; } plus[] = { { "Arial", 1854, 434, 67 }, { "Helvetica", 1854, 434, 67 }, { "Times New Roman", 1825, 443, 87 }, { "Times", 1825, 443, 87 }, { "Microsoft Sans Serif", 1888, 430, 0 }, { "MS Sans Serif", 1888, 430, 0 }, { "MS Shell Dlg", 1888, 430, 0 } };
+        for (size_t i = 0; i < sizeof plus / sizeof *plus; i++) if (!strcmp(b->name, plus[i].name)) { o->asc = (int)lround(plus[i].asc * o->upem / 2048.); o->desc = (int)lround(plus[i].desc * o->upem / 2048.); o->gap = (int)lround(plus[i].gap * o->upem / 2048.); }
+    }
 }
 bool vfont_info(void *face, VFont *o) { if (!face) return false; gui_lock(); vfont_fill(face, NULL, o); gui_unlock(); return true; }
 bool vfont_find(const u16 *name, int weight, bool italic, bool exact, VFont *o) { // như CreateFont của Windows; exact: chỉ nhận họ có thật hoặc phông Windows mà engine thay được
