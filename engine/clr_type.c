@@ -4,6 +4,7 @@
 
 struct Known K;
 pthread_mutex_t clr_lock;
+__thread u32 clr_locks;
 static Class *static_list; // mọi lớp có vùng tĩnh, cho GC
 Class *clr_static_list(void); Class *clr_static_list(void) { return static_list; }
 Class **clr_tls_classes; u32 clr_ntls;

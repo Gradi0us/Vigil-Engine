@@ -201,8 +201,9 @@ extern struct Known {
     u32 t_impl, t_generic;                                       // Type._impl
 } K;
 extern pthread_mutex_t clr_lock;                         // khoá nạp kiểu và dịch (đệ quy)
-#define LOCKED() pthread_mutex_lock(&clr_lock)
-#define UNLOCK() pthread_mutex_unlock(&clr_lock)
+extern __thread u32 clr_locks;                          // số lần luồng này đang giữ clr_lock (bionic không cho xem ai đang giữ khoá)
+#define LOCKED() (pthread_mutex_lock(&clr_lock), clr_locks++)
+#define UNLOCK() (clr_locks--, pthread_mutex_unlock(&clr_lock))
 bool frame_step(Method *m, u32 at, u32 *in, Method **who, u32 *il); // clr_exec.c
 bool pdb_line(Method *m, u32 il, const char **file, u32 *line, u32 *col); // tệp và dòng nguồn của một lệnh IL
 void *perm(size_t n);                                    // bộ nhớ sống mãi, đã xoá 0

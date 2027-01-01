@@ -66,7 +66,7 @@ Object *type_object(ClrThread *t, Class *c) {
 _Noreturn void clr_unsupported(const char *fmt, ...) {
     va_list v; fflush(stdout); fprintf(stderr, "vigil-clr: chưa hỗ trợ "); va_start(v, fmt); vfprintf(stderr, fmt, v); va_end(v); fputc('\n', stderr);
     ClrThread *t = clr_self; static int soft = -1; if (soft < 0) soft = getenv("VIGIL_CLR_SOFT") != NULL; // chỉ để chạy trọn các bộ thử: ném NotSupportedException thay vì dừng
-    if (soft && t && t->fr && clr_lock.__data.__owner != (int)gettid()) clr_throw_new(t, "System", "NotSupportedException", "vigil-clr: chưa hỗ trợ");
+    if (soft && t && t->fr && !clr_locks) clr_throw_new(t, "System", "NotSupportedException", "vigil-clr: chưa hỗ trợ");
     if (clr_trace && t) for (Frame *f = t->fr; f && f > t->frames; f--) if (f->m && f->m->cls) { char b[400]; fprintf(stderr, "   tại %s.%s\n", cls_fullname(f->m->cls, b, sizeof b, 2), f->m->name); }
     process_exit(0x80131700u);
 }
