@@ -126,7 +126,10 @@ static Slot *slot_named(const char *dll, size_t dn, const char *name) {
     return NULL;
 }
 static int add_aliases(const char **out, int n, int max);
+static void index_tables(void);
+static pthread_once_t index_once = PTHREAD_ONCE_INIT;
 int api_dlls(const char **out, int max) { // tên các DLL có trong bảng, không lặp
+    pthread_once(&index_once, index_tables); // ổ C ghi tệp DLL (stubs_make) trước khi pe_start lập bảng
     int n = 0;
     for (u32 k = 0; k < run_n; k++) {
         const char *last = runs[k].dll; int i = 0; while (i < n && strcmp(out[i], last)) i++;
@@ -2413,7 +2416,7 @@ void pe_start(const char *host_exe, bool check_only) {
     strict_dll = strict && !strcmp(strict, "1");
     check_mode = check_only;
     history_start();
-    index_tables();
+    pthread_once(&index_once, index_tables);
     peb_init();
     bool net64 = false; // EXE .NET "AnyCPU": bộ chạy .NET viết riêng chạy nó thành tiến trình 64 bit như Windows x64; đường Wine Mono vẫn dùng bản 32 bit
     if (host_exe && getenv("VIGIL_CLR") && !strcmp(getenv("VIGIL_CLR"), "native")) { const int fd = open(host_exe, O_RDONLY | O_CLOEXEC); struct stat st; if (fd >= 0) { if (!fstat(fd, &st)) { u64 len = (u64)st.st_size; u8 *il = il_image(fd, &len, true); net64 = il != NULL; free(il); } close(fd); } }
