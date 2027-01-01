@@ -3191,8 +3191,8 @@ static u64 find_first(Cpu *c, const char *p, void *out, bool w) {
         if (found && (under(h, "/storage", &base) || under(h, "/sdcard", &base) ||
                       strstr(h, "/ExternalGame")) &&
             dir_find(h, pattern, hit, sizeof hit) > 0 && strcmp(hit, pattern)) {
-            struct stat alternate;
-            if (stat_in(h, hit, &alternate) && alternate.st_dev == seen.st.st_dev && alternate.st_ino == seen.st.st_ino)
+            Look alternate;
+            if (look_in(h, hit, &alternate) && alternate.st.st_dev == seen.st.st_dev && alternate.st.st_ino == seen.st.st_ino)
                 leaf = hit;
         }
 #endif

@@ -6,6 +6,7 @@
 #include "clr.h"
 #include "clr_ops.h"
 #include <math.h>
+extern void cls_ready(Class *c);
 
 const char *const clr_op_name[] = {
 #define X(n) #n,
@@ -536,7 +537,7 @@ static void do_call(Tr *t, Method *m, bool virt, Class *constr) {
     else { if (base + 8 > t->max) t->max = base + 8; emit(t, op, base, base, b, p); }
 }
 static void do_newobj(Tr *t, Method *m) {
-    Class *c = m->cls; mth_sig(m); cls_layout(c); cls_vtable(c); if (unlikely((c->gdef ? c->gdef : c)->lack != NULL)) { extern void cls_ready(Class *); cls_ready(c); } if (bad(t)) return; if (m->vararg) clr_unsupported("hàm tạo vararg của %s", c->name);
+    Class *c = m->cls; mth_sig(m); cls_layout(c); cls_vtable(c); if (unlikely((c->gdef ? c->gdef : c)->lack != NULL)) cls_ready(c); if (bad(t)) return; if (m->vararg) clr_unsupported("hàm tạo vararg của %s", c->name);
     if (crawl_name(m)) { m->crawls = t->cx->m->crawls = 1; if (t->cx->inl) { t->abort_inline = true; return; } }
     const u32 n = m->nparams; Ent args[260]; if (n > 256 || t->sp < n) { t->fail = true; return; }
     for (u32 i = n; i--;) { args[i] = pop(t); }
