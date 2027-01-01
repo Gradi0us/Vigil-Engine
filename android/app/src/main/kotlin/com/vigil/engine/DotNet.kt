@@ -10,7 +10,8 @@ import java.nio.file.Files
 import java.util.zip.ZipInputStream
 
 /**
- * Bộ chạy .NET Framework (Wine Mono) đi kèm app, dùng chung cho mọi ổ C qua biến VIGIL_MONO.
+ * Gói .NET Framework (Wine Mono) đi kèm app, dùng chung cho mọi ổ C qua biến VIGIL_MONO.
+ * App chạy .NET bằng lõi tự viết (VIGIL_CLR=native, xem Store.kt) và chỉ mượn thư viện lớp trong gói này.
  * Gói assets/wine-mono.zip do tools/wine-mono/dung.sh làm ra và không bắt buộc: bản dựng thiếu nó thì mọi hàm ở đây không làm gì.
  */
 internal object DotNet {

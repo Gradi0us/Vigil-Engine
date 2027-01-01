@@ -198,7 +198,7 @@ object Store {
         val tmp = tmp(c).path
         e["HOME"] = tmp; e["TMPDIR"] = tmp
         e["VIGIL_CHILD"] = runner(c).path                                                 // CreateProcess mở tiến trình con bằng tệp này
-        DotNet.dir(c)?.let { e["VIGIL_MONO"] = it.path }                                  // bộ chạy .NET đi kèm, nếu bản dựng có
+        DotNet.dir(c)?.let { e["VIGIL_MONO"] = it.path; e["VIGIL_CLR"] = "native" }       // lõi .NET tự viết, dùng thư viện lớp trong gói đi kèm; VIGIL_CLR=mono quay về Wine Mono
         e["VIGIL_SCREEN"] = screen(c)
         e["VIGIL_FRAME"] = frame(c).toString()
         e["VIGIL_STATS"] = "1"
